@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BridgeX – Borrow a helping hand</title>
+<meta name="claude:search" content="Second redesign of BridgeX, a temporary remote computer help tool. Split-screen landing page with Get help and Give help tabs, and a boarding-pass style access ticket with a circular countdown, invite link and Allow or Decline prompt. Clean white, slate and teal, light theme only.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@500;700;800&family=Nunito+Sans:wght@400;600;700&display=swap">
+<style>
+:root{
+  --bg:#F6F8FA;--surface:#FFFFFF;--ink:#1E293B;--muted:#5B6B7F;--line:#DDE4EC;
+  --brand:#0E7C86;--brand-ink:#FFFFFF;--accent:#0E7C86;--accent-soft:#E0F2F1;
+  --panel:#E4F1F0;--panel-ink:#1E293B;--panel-muted:#4B6168;
+  --ok:#17794d;--ok-soft:#DDF3E8;--warn:#8A5300;--warn-soft:#FDF1D6;--danger:#b3261e;--danger-soft:#fdeceb;
+  color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+
+
+html{scroll-padding-top:env(safe-area-inset-top,0px);height:100%}
+*{box-sizing:border-box}
+body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);font:16px/1.6 "Nunito Sans",system-ui,sans-serif}
+h1,h2,h3,.logo,.code{font-family:Sora,system-ui,sans-serif;letter-spacing:-.025em}
+button{font:inherit;cursor:pointer}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:999px;padding:13px 24px;font-weight:700;border:2px solid var(--ink);background:transparent;color:var(--ink);transition:transform .15s}
+.btn:hover{transform:translateY(-2px)}
+.btn.primary{background:var(--brand);border-color:var(--brand);color:var(--brand-ink)}
+.btn.hot{background:var(--accent);border-color:var(--accent);color:#FFFFFF}
+.btn.danger{border-color:var(--danger);color:var(--danger)}
+.logo{display:flex;align-items:center;gap:10px;font-weight:800;font-size:22px;background:none;border:0;padding:0;color:inherit}
+.mark svg{stroke:#fff}.mark{width:38px;height:38px;border-radius:50% 50% 50% 12px;background:var(--accent);display:grid;place-items:center}
+/* landing */
+.split{display:grid;grid-template-columns:1fr 1fr;min-height:100vh}
+.left{background:var(--panel);color:var(--panel-ink);padding:32px clamp(24px,5vw,72px);display:flex;flex-direction:column;gap:40px}
+.left h1{font-size:clamp(34px,4.6vw,58px);line-height:1.05;margin:auto 0 0;font-weight:800;max-width:14ch}
+.left p.lead{color:var(--panel-muted);font-size:18px;max-width:40ch;margin:0}
+.perks{list-style:none;padding:0;margin:0 0 auto;display:grid;gap:14px}
+.perks li{display:flex;gap:12px;align-items:center}
+.perks .dot{width:30px;height:30px;border-radius:50%;background:rgba(14,124,134,.14);display:grid;place-items:center;flex:none;color:var(--accent)}
+.right{padding:32px clamp(24px,5vw,72px);display:flex;flex-direction:column}
+.topnav{display:flex;justify-content:flex-end;gap:22px;color:var(--muted);font-size:15px;margin-bottom:auto}
+.topnav a{color:inherit;text-decoration:none}.topnav a:hover{color:var(--ink)}
+.box{width:100%;max-width:460px;margin:auto}
+.tabs{display:grid;grid-template-columns:1fr 1fr;background:var(--line);border-radius:999px;padding:5px;margin-bottom:28px}
+.tabs button{border:0;background:none;border-radius:999px;padding:11px;font-weight:700;color:var(--muted)}
+.tabs button[aria-selected="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.15)}
+.box h2{font-size:28px;margin:0 0 8px}
+.box p{color:var(--muted);margin:0 0 22px}
+.how{margin:26px 0 0;padding:0;list-style:none;display:grid;gap:10px;font-size:15px}
+.how li{display:flex;gap:10px}.how b{color:var(--brand);min-width:18px}
+input{width:100%;font:700 24px Sora,sans-serif;letter-spacing:.25em;text-transform:uppercase;text-align:center;padding:16px;border-radius:16px;border:2px solid var(--line);background:var(--surface);color:var(--ink);margin-bottom:12px}
+input::placeholder{font-size:16px;letter-spacing:0;font-weight:600;color:var(--muted);text-transform:none}
+.hint{font-size:14px;color:var(--muted);min-height:22px;margin:10px 0 0!important}.hint.err{color:var(--danger)!important}
+/* host */
+.hostwrap{max-width:900px;margin:0 auto;padding:28px clamp(18px,4vw,36px) 64px}
+.hostbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:40px}
+.hostwrap h1{font-size:clamp(28px,4.4vw,44px);line-height:1.1;margin:0 0 10px;font-weight:800}
+.hostwrap .lead{color:var(--muted);margin:0 0 30px;max-width:52ch}
+.ticket{display:grid;grid-template-columns:1fr 220px;background:var(--surface);border-radius:24px;position:relative;box-shadow:0 18px 40px -22px rgba(30,41,59,.28)}
+.main{padding:30px}
+.stub{padding:30px 20px;border-left:3px dashed var(--line);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;position:relative}
+.stub::before,.stub::after{content:"";position:absolute;left:-14px;width:26px;height:26px;border-radius:50%;background:var(--bg)}
+.stub::before{top:-13px}.stub::after{bottom:-13px}
+.label{font-size:14px;color:var(--muted);font-weight:600}
+.code{font-size:clamp(38px,8vw,64px);font-weight:800;letter-spacing:.14em;margin:6px 0 18px;color:var(--brand)}
+.pill{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;padding:6px 13px;border-radius:999px;background:var(--warn-soft);color:var(--warn)}
+.pill i{width:8px;height:8px;border-radius:50%;background:currentColor;animation:pulse 1.6s ease-in-out infinite}
+.pill.ok{background:var(--ok-soft);color:var(--ok)}.pill.end{background:var(--danger-soft);color:var(--danger)}
+.pill.ok i,.pill.end i{animation:none}
+@keyframes pulse{50%{opacity:.25}}
+.linkrow{display:flex;gap:10px;align-items:center;background:var(--bg);border-radius:14px;padding:10px 10px 10px 16px;font-weight:600;font-size:14.5px}
+.linkrow span{flex:1;overflow-wrap:anywhere}
+.linkrow .btn{padding:8px 16px;font-size:14px;border-width:1.5px}
+.ring{position:relative;width:120px;height:120px}
+.ring svg{transform:rotate(-90deg)}
+.ring b{position:absolute;inset:0;display:grid;place-items:center;font:800 24px Sora,sans-serif}
+.safe{font-size:13.5px;color:var(--muted)}
+.ask{margin-top:22px;padding:20px 24px;border-radius:20px;background:var(--accent-soft);display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.ask p{margin:0;flex:1;min-width:220px}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%) translateY(30px);opacity:0;background:var(--ink);color:var(--bg);padding:10px 20px;border-radius:999px;font-size:14.5px;transition:.25s;pointer-events:none;z-index:5}
+.toast.show{opacity:1;transform:translateX(-50%)}
+@media (max-width:860px){
+  .split{grid-template-columns:1fr;min-height:0}
+  .left{gap:24px}.left h1{margin-top:12px}.perks{margin:0}
+  .ticket{grid-template-columns:1fr}
+  .stub{border-left:0;border-top:3px dashed var(--line)}
+  .stub::before,.stub::after{top:-13px;bottom:auto;left:auto}.stub::before{left:-13px}.stub::after{right:-13px}
+  .topnav{display:none}.right{padding-top:36px;padding-bottom:48px}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="landing" class="split">
+  <section class="left">
+    <button class="logo" data-home aria-label="BridgeX home"><span class="mark"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#1b0d03" stroke-width="2.4" stroke-linecap="round"><path d="M3 17c3-8 15-8 18 0M3 17h18M8 17v-3M16 17v-3"/></svg></span>BridgeX</button>
+    <h1>Borrow a helping hand, not your whole computer.</h1>
+    <p class="lead">A short-lived pass lets a friend, teacher or support agent fix things on your screen. You decide who comes in and when they leave.</p>
+    <ul class="perks">
+      <li><span class="dot">✓</span>Passes expire after 5 minutes</li>
+      <li><span class="dot">✓</span>Nobody joins until you click Allow</li>
+      <li><span class="dot">✓</span>One click ends the session</li>
+    </ul>
+  </section>
+  <section class="right">
+    <nav class="topnav"><a href="#how">How it works</a><a href="#help">Help</a><a href="#security">Security</a></nav>
+    <div class="box">
+      <div class="tabs" role="tablist">
+        <button role="tab" aria-selected="true" id="tGet">I need help</button>
+        <button role="tab" aria-selected="false" id="tGive">I’m helping</button>
+      </div>
+      <div id="pGet">
+        <h2>Get a pass for your helper</h2>
+        <p>You will get a six-character code to share. Your screen stays private until you approve.</p>
+        <button class="btn hot" id="create">Create access pass</button>
+        <ol class="how" id="how">
+          <li><b>1</b>Create a pass and send the code</li>
+          <li><b>2</b>Your helper enters it and asks to join</li>
+          <li><b>3</b>You allow them in, and end it any time</li>
+        </ol>
+      </div>
+      <div id="pGive" hidden>
+        <h2>Enter the code you were given</h2>
+        <p>Ask the person you are helping for their code. They will approve you on their side.</p>
+        <input id="codeIn" maxlength="6" placeholder="Enter code" autocomplete="off" spellcheck="false" aria-label="Access code">
+        <button class="btn primary" id="joinBtn" style="width:100%">Ask to join</button>
+        <p class="hint" id="joinHint" aria-live="polite"></p>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="host" hidden>
+  <div class="hostwrap">
+    <div class="hostbar"><button class="logo" data-home><span class="mark"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#1b0d03" stroke-width="2.4" stroke-linecap="round"><path d="M3 17c3-8 15-8 18 0M3 17h18M8 17v-3M16 17v-3"/></svg></span>BridgeX</button><span class="label">Hosting a session</span></div>
+    <h1 id="hTitle">Your pass is ready.</h1>
+    <p class="lead" id="hLead">Send the code to someone you trust. Your computer stays protected until you approve their request.</p>
+    <div class="ticket">
+      <div class="main">
+        <span class="pill" id="pill"><i></i><span id="pillTxt">Waiting for your helper</span></span>
+        <div class="label" style="margin-top:22px">Access code</div>
+        <div class="code" id="code" aria-label="Access code">------</div>
+        <div class="label" style="margin-bottom:8px">Invite link</div>
+        <div class="linkrow"><span id="link"></span><button class="btn" id="copyLink">Copy</button></div>
+      </div>
+      <div class="stub">
+        <div class="ring"><svg width="120" height="120" viewBox="0 0 100 100"><circle cx="50" cy="50" r="44" fill="none" stroke="var(--line)" stroke-width="8"/><circle id="arc" cx="50" cy="50" r="44" fill="none" stroke="var(--brand)" stroke-width="8" stroke-linecap="round" stroke-dasharray="276.46" stroke-dashoffset="0"/></svg><b id="timer">05:00</b></div>
+        <div class="label" id="tLabel">until this code expires</div>
+        <div class="safe">You approve every request.</div>
+      </div>
+    </div>
+    <div class="ask" id="ask" hidden>
+      <p><b>Someone wants to connect.</b> Only allow people you know.</p>
+      <div class="row"><button class="btn primary" id="allow">Allow</button><button class="btn" id="deny">Decline</button></div>
+    </div>
+    <div class="actions"><button class="btn" id="copyCode">Copy code</button><button class="btn" id="demo">Preview a join request</button><button class="btn danger" id="endBtn">End session</button></div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+(function(){
+  var $=function(i){return document.getElementById(i)};
+  var chars="ABCDEFGHJKLMNPQRSTUVWXYZ23456789",tick=null,left=300,total=300,mode="wait";
+  function toast(t){var e=$("toast");e.textContent=t;e.classList.add("show");setTimeout(function(){e.classList.remove("show")},1800)}
+  function show(v){$("landing").hidden=v!=="landing";$("host").hidden=v!=="host";window.scrollTo(0,0)}
+  function mk(){var s="";for(var i=0;i<6;i++)s+=chars[Math.floor(Math.random()*chars.length)];return s}
+  function fmt(n){var m=Math.floor(n/60),s=n%60;return(m<10?"0":"")+m+":"+(s<10?"0":"")+s}
+  function pill(c,t){$("pill").className="pill "+c;$("pillTxt").textContent=t}
+  function draw(){$("timer").textContent=fmt(left);$("arc").setAttribute("stroke-dashoffset",276.46*(1-left/total))}
+  function wait(){mode="wait";$("ask").hidden=true;$("demo").hidden=false;pill("","Waiting for your helper");$("hTitle").textContent="Your pass is ready.";$("hLead").textContent="Send the code to someone you trust. Your computer stays protected until you approve their request."}
+  function start(){var c=mk();$("code").textContent=c;$("link").textContent="bridgex.app/join?code="+c;
+    left=total=300;$("tLabel").textContent="until this code expires";$("endBtn").textContent="End session";wait();draw();clearInterval(tick);
+    tick=setInterval(function(){left--;if(left<=0){left=0;clearInterval(tick);if(mode==="wait"){pill("end","Code expired");$("hTitle").textContent="This pass has expired.";$("hLead").textContent="Create a new one whenever you are ready.";$("demo").hidden=true}}draw()},1000);
+    show("host")}
+  function stop(){clearInterval(tick);show("landing")}
+  $("create").onclick=start;
+  document.querySelectorAll("[data-home]").forEach(function(b){b.onclick=stop});
+  $("endBtn").onclick=function(){stop();toast("Session ended. Access removed.")};
+  function tab(g){$("pGet").hidden=g;$("pGive").hidden=!g;$("tGet").setAttribute("aria-selected",!g);$("tGive").setAttribute("aria-selected",g)}
+  $("tGet").onclick=function(){tab(false)};$("tGive").onclick=function(){tab(true)};
+  function copy(t,m){try{navigator.clipboard.writeText(t).then(function(){toast(m)},function(){toast("Press Ctrl+C to copy")})}catch(e){toast("Press Ctrl+C to copy")}}
+  $("copyCode").onclick=function(){copy($("code").textContent,"Code copied")};
+  $("copyLink").onclick=function(){copy("https://"+$("link").textContent,"Invite link copied")};
+  $("demo").onclick=function(){if(left<=0)return;mode="ask";$("ask").hidden=false;$("demo").hidden=true;pill("","Request waiting for you");$("hTitle").textContent="Someone would like to join.";$("hLead").textContent="Nothing happens until you choose Allow."};
+  $("allow").onclick=function(){mode="live";clearInterval(tick);$("ask").hidden=true;pill("ok","Connected");$("endBtn").textContent="End session now";left=total=3600;$("tLabel").textContent="left in this session";draw();
+    $("hTitle").textContent="You are connected.";$("hLead").textContent="Your helper can see your screen. End the session whenever you like.";
+    tick=setInterval(function(){left--;draw();if(left<=0)stop()},1000)};
+  $("deny").onclick=function(){wait();toast("Request declined")};
+  $("joinBtn").onclick=function(){var v=$("codeIn").value.trim(),h=$("joinHint");
+    if(v.length<6){h.className="hint err";h.textContent="Codes have 6 characters. Check what you were sent and try again."}
+    else{h.className="hint";h.textContent="Request sent. Waiting for the host to say yes."}};
+  $("codeIn").addEventListener("keydown",function(e){if(e.key==="Enter")$("joinBtn").click()});
+})();
+</script>
+</body>
+</html>

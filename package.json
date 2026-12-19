@@ -1,0 +1,19 @@
+{
+  "name": "bridgeex",
+  "version": "1.0.0",
+  "description": "BridgeX is a web app served by its Express and Socket.IO backend. Session codes are created and checked through its API, and approval decisions are sent in real time. After the host approves, the host can share a screen with the guest over WebRTC. The Electron Host Agent also enables approved guests to control the host mouse and keyboard.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "playwright test --config tests/playwright.config.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@playwright/test": "^1.63.0"
+  }
+}

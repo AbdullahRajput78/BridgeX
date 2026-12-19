@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: bridgex-backend
+    runtime: node
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: PUBLIC_BACKEND_URL
+        sync: false
+      - key: PUBLIC_FRONTEND_URL
+        sync: false
+      - key: HOST_AGENT_DOWNLOAD_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APIKEY
+        sync: false
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false

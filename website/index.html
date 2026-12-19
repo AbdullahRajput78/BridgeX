@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#F6F8FA">
+    <meta name="description" content="BridgeX creates a temporary, host-approved bridge between two computers.">
+    <title>BridgeX — A temporary bridge between computers</title>
+    <script>
+      document.documentElement.dataset.theme =
+        localStorage.getItem("bridgex-theme") === "dark" ? "dark" : "light";
+    </script>
+    <link rel="stylesheet" href="styles.css">
+    <script src="runtime-config.js" defer></script>
+    <script src="socket-loader.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div class="site-shell">
+      <header class="topbar">
+        <a class="brand" href="#/" aria-label="BridgeX home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M4 18h16M6 15V8a6 6 0 0 1 12 0v7M9 11a3 3 0 0 1 6 0M12 11v4" />
+            </svg>
+          </span>
+          <span>Bridge<span class="brand-accent">X</span></span>
+        </a>
+        <nav class="topbar-right" aria-label="Main navigation">
+          <a class="nav-link" id="home-nav-link" href="#/" hidden>Home</a>
+          <a class="nav-link" href="#/host-agent-download">Host Agent</a>
+          <a class="nav-link" href="#/how-it-works">How it works</a>
+          <a class="nav-link" href="#/help">Help</a>
+          <a class="nav-link" href="#/security">Security</a>
+          <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch to dark theme"
+            title="Switch to dark theme" aria-pressed="false">
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M20.2 15.1A8.4 8.4 0 0 1 8.9 3.8 8.5 8.5 0 1 0 20.2 15.1Z" />
+            </svg>
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" />
+            </svg>
+          </button>
+        </nav>
+      </header>
+
+      <main id="app" tabindex="-1">
+        <div class="loading-state">Loading BridgeX…</div>
+      </main>
+
+      <footer class="footer">
+        <span>BridgeX <span id="year"></span></span>
+        <span>Real-time approval · Live screen sharing</span>
+        <span class="footer-note">Remote input available in Electron Host Agent</span>
+      </footer>
+    </div>
+  </body>
+</html>

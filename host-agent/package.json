@@ -1,0 +1,69 @@
+{
+  "name": "host-agent",
+  "version": "1.2.0",
+  "description": "BridgeX Windows Host Agent for approved remote support sessions",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack:win": "electron-builder --dir --win",
+    "predist:win": "node ../scripts/write-host-agent-config.js",
+    "dist:win": "electron-builder --win nsis",
+    "predist:win:dev": "node ../scripts/write-host-agent-config.js --allow-loopback",
+    "dist:win:dev": "electron-builder --win nsis",
+    "predist:win:prod": "node ../scripts/write-host-agent-config.js",
+    "dist:win:prod": "electron-builder --win nsis"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.6"
+  },
+  "devDependencies": {
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.bridgex.hostagent",
+    "productName": "BridgeX Host Agent",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "**/*",
+      "!release/**",
+      "!node_modules/.cache/**"
+    ],
+    "artifactName": "BridgeX-Host-Agent-Setup-${arch}.${ext}",
+    "protocols": [
+      {
+        "name": "BridgeX Host Agent",
+        "schemes": [
+          "bridgex-agent"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "assets/bridgex.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": false
+    }
+  }
+}

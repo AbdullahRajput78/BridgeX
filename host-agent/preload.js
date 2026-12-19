@@ -1,0 +1,103 @@
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("bridgeXHost", {
+  setSessionState(state) {
+    ipcRenderer.send("bridgex:session-state", state);
+  },
+  sendInput(input) {
+    return ipcRenderer.invoke("bridgex:input", input);
+  },
+  sendAnnotation(annotation) {
+    ipcRenderer.send("bridgex:annotation", annotation);
+  },
+  clearAnnotations() {
+    ipcRenderer.send("bridgex:clear-annotations");
+  },
+  reportCaptureSettings(settings) {
+    ipcRenderer.send("bridgex:capture-settings", settings);
+  },
+  getDisplays() {
+    return ipcRenderer.invoke("bridgex:get-displays");
+  },
+  selectDisplay(displayId) {
+    return ipcRenderer.invoke("bridgex:select-display", displayId);
+  },
+  getCredentialProtectionStatus() {
+    return ipcRenderer.invoke("bridgex:credential-protection-status");
+  },
+  onCredentialProtectionStatus(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = (_event, status) => {
+      if (["starting", "ready", "unavailable"].includes(status)) {
+        callback(status);
+      }
+    };
+    ipcRenderer.on("bridgex:credential-protection-status", listener);
+    return () => ipcRenderer.removeListener("bridgex:credential-protection-status", listener);
+  },
+  onCredentialRegions(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = (_event, payload) => {
+      if (!payload || typeof payload.displayId !== "string" ||
+          !Array.isArray(payload.regions) || payload.regions.length > 2000) {
+        return;
+      }
+      const regions = payload.regions.filter(region =>
+        region && ["x", "y", "width", "height"].every(key =>
+          Number.isFinite(region[key])) &&
+        region.x >= 0 && region.y >= 0 &&
+        region.width > 0 && region.height > 0 &&
+        region.x + region.width <= 1.001 &&
+        region.y + region.height <= 1.001
+      ).map(region => ({
+        x: region.x,
+        y: region.y,
+        width: region.width,
+        height: region.height
+      }));
+      callback({ displayId: payload.displayId, regions });
+    };
+    ipcRenderer.on("bridgex:credential-regions", listener);
+    return () => ipcRenderer.removeListener("bridgex:credential-regions", listener);
+  },
+  onAgentAttach(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = (_event, session) => {
+      if (session && typeof session.code === "string" &&
+          typeof session.token === "string") {
+        callback(session);
+      }
+    };
+    ipcRenderer.on("bridgex:attach-session", listener);
+    return () => ipcRenderer.removeListener("bridgex:attach-session", listener);
+  },
+  onDisplaysChanged(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = (_event, inventory) => callback(inventory);
+    ipcRenderer.on("bridgex:displays-changed", listener);
+    return () => ipcRenderer.removeListener("bridgex:displays-changed", listener);
+  },
+  notify(type) {
+    if (type === "session-warning") {
+      ipcRenderer.send("bridgex:notify", type);
+    }
+  },
+  onViewOnly(callback) {
+    if (typeof callback === "function") {
+      ipcRenderer.on("bridgex:view-only", (_event, value) => callback(value === true));
+    }
+  },
+  onForceEnd(callback) {
+    if (typeof callback === "function") {
+      ipcRenderer.on("bridgex:force-end", (_event, data) => callback(data));
+    }
+  }
+});

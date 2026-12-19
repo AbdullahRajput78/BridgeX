@@ -1,0 +1,35 @@
+name: Build and publish Host Agent
+
+on:
+  push:
+    tags:
+      - "host-agent-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: host-agent/package-lock.json
+      - name: Install Host Agent dependencies
+        run: npm.cmd ci --prefix host-agent
+      - name: Build Windows installer
+        env:
+          BRIDGEX_BACKEND_URL: ${{ vars.BRIDGEX_BACKEND_URL }}
+          BRIDGEX_WEB_ORIGINS: ${{ vars.BRIDGEX_WEB_ORIGINS }}
+        run: npm.cmd run dist:win --prefix host-agent
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag host-agent/release/BridgeX-Host-Agent-Setup-x64.exe `
+            --title "BridgeX Host Agent $tag" --generate-notes
