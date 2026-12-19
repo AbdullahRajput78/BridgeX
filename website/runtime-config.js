@@ -3,7 +3,7 @@
   // Edit this backendUrl before deploying the website to Netlify.
   const backendUrl = isLocalhost
     ? "http://localhost:3000"
-    : "https://REPLACE-WITH-YOUR-BACKEND-URL";
+    : "https://api.aabdullah.site";
 
   window.BRIDGEX_CONFIG = { backendUrl };
 
