@@ -4,6 +4,27 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
   setSessionState(state) {
     ipcRenderer.send("bridgex:session-state", state);
   },
+  reportAgentDiagnostic(event, details = {}) {
+    const allowedEvents = [
+      "session_create_requested",
+      "socket_connect_attempt",
+      "socket_connected",
+      "socket_connect_error",
+      "session_created",
+      "session_failed",
+      "socket_disconnected"
+    ];
+    if (!allowedEvents.includes(event)) {
+      return;
+    }
+    const report = { event };
+    for (const key of ["code", "message", "description", "context", "transport"]) {
+      if (typeof details[key] === "string") {
+        report[key] = details[key].replace(/[\r\n\t]/g, " ").slice(0, 180);
+      }
+    }
+    ipcRenderer.send("bridgex:agent-diagnostic", report);
+  },
   sendInput(input) {
     return ipcRenderer.invoke("bridgex:input", input);
   },

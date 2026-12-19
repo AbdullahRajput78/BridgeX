@@ -12,7 +12,7 @@ services:
       - key: FRONTEND_ORIGINS
         sync: false
       - key: PUBLIC_BACKEND_URL
-        sync: false
+        value: https://api.aabdullah.site
       - key: PUBLIC_FRONTEND_URL
         sync: false
       - key: HOST_AGENT_DOWNLOAD_URL

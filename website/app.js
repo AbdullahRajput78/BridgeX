@@ -16,9 +16,9 @@ const HOST_AGENT_REQUIRED_CAPABILITIES = [
   "multi-display",
   "session-handoff"
 ];
-const HOST_AGENT_MINIMUM_VERSION = "1.1.0";
+const HOST_AGENT_MINIMUM_VERSION = "1.2.3";
 const HOST_AGENT_POLL_INTERVAL_MS = 2500;
-const HOST_SESSION_START_TIMEOUT_MS = 90000;
+const HOST_SESSION_START_TIMEOUT_MS = 30000;
 const GUEST_PERMISSION_MODES = [
   { value: "view-only", label: "View Only" },
   { value: "full-control", label: "Full Control" },
@@ -204,6 +204,44 @@ function updateHostAgentState() {
         : []
     });
   }
+}
+
+function reportHostAgentDiagnostic(event, details) {
+  if (window.bridgeXHost &&
+      typeof window.bridgeXHost.reportAgentDiagnostic === "function") {
+    window.bridgeXHost.reportAgentDiagnostic(event, details);
+  }
+}
+
+function waitForAgentVisibility(signal) {
+  if (!document.hidden || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    const check = () => {
+      if (!document.hidden || signal.aborted) {
+        document.removeEventListener("visibilitychange", check);
+        signal.removeEventListener("abort", check);
+        resolve();
+      }
+    };
+    document.addEventListener("visibilitychange", check);
+    signal.addEventListener("abort", check, { once: true });
+    check();
+  });
+}
+
+function waitForAgentPollDelay(delayMs, signal) {
+  return new Promise(resolve => {
+    let timer;
+    const finish = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    timer = window.setTimeout(finish, delayMs);
+    signal.addEventListener("abort", finish, { once: true });
+  });
 }
 
 function hasMonitorSelectionApi() {
@@ -1944,7 +1982,9 @@ async function startSession({ requireAgent = false } = {}) {
     hostSessionStartTimer = null;
     hostSessionStartTimedOut = true;
     hostSessionStartError =
-      "Session creation timed out after 90 seconds. Check your connection, then retry.";
+      "Session creation timed out after 30 seconds. Check the Host Agent status and retry.";
+    hostSessionStarting = false;
+    hostSessionRequested = false;
     abortController.abort();
     render();
   }, HOST_SESSION_START_TIMEOUT_MS);
@@ -1993,13 +2033,22 @@ async function startSession({ requireAgent = false } = {}) {
           !/^[a-f0-9]{64}$/i.test(agentCredential.token)) {
         throw new Error("The session service returned an invalid Host Agent credential.");
       }
-      const attachResponse = await fetch(HOST_AGENT_ATTACH_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: data.code, token: agentCredential.token }),
-        cache: "no-store",
-        signal: AbortSignal.timeout(5000)
-      });
+      let attachResponse;
+      try {
+        attachResponse = await fetch(HOST_AGENT_ATTACH_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: data.code, token: agentCredential.token }),
+          cache: "no-store",
+          targetAddressSpace: "local",
+          signal: AbortSignal.timeout(5000)
+        });
+      } catch (error) {
+        if (error.name === "TypeError") {
+          throw new Error("The browser could not reach the local Host Agent. Allow local-network access for this site, then retry.");
+        }
+        throw error;
+      }
       if (!attachResponse.ok) {
         const errorBody = await attachResponse.json().catch(() => null);
         const errorCode = errorBody && [
@@ -2061,7 +2110,7 @@ async function startSession({ requireAgent = false } = {}) {
       hostSessionStartTimer = null;
     }
     hostSessionStartError = hostSessionStartTimedOut
-      ? "Session creation timed out after 90 seconds. Check your connection, then retry."
+      ? "Session creation timed out after 30 seconds. Check the Host Agent status and retry."
       : `Could not create a session: ${error.message}`;
     setFormError("create", hostSessionStartError);
     render();
@@ -2073,31 +2122,49 @@ async function startSession({ requireAgent = false } = {}) {
 }
 
 async function waitForAgentSession(code, signal) {
-  const deadline = Date.now() + 110000;
+  const deadline = Date.now() + HOST_SESSION_START_TIMEOUT_MS;
+  let pollDelay = 2000;
   while (!signal.aborted && Date.now() < deadline) {
+    await waitForAgentVisibility(signal);
+    if (signal.aborted) {
+      throw signal.reason || new Error("Session creation was canceled.");
+    }
     try {
       const response = await fetch(HOST_AGENT_STATUS_URL, {
         cache: "no-store",
+        targetAddressSpace: "local",
         signal
       });
       if (response.ok) {
         const status = await response.json();
+        if (status.phase === "error" && status.lastError) {
+          throw new Error(
+            `Host Agent ${status.lastError.code}: ${status.lastError.message}`
+          );
+        }
         if (status.sessionAttached === true && status.sessionCode === code &&
-            status.backendStatus === "connected") {
+            status.backendStatus === "connected" && status.phase === "ready") {
           return;
         }
+      } else {
+        throw new Error(`Host Agent status returned HTTP ${response.status}.`);
       }
     } catch (error) {
       if (signal.aborted) {
         throw error;
       }
-      if (error.name !== "AbortError" && error.name !== "TimeoutError") {
-        console.warn("[Agent bridge] Waiting for local Agent:", error.message);
-      }
+      const localAccessHint = error.name === "NotAllowedError" ||
+        error.name === "TypeError" ||
+        error.name === "SecurityError" ||
+        /local network|private network/i.test(error.message || "");
+      throw new Error(localAccessHint
+        ? "The browser blocked local-network access to the Host Agent. Allow local-network access for this site, then retry."
+        : `Could not read Host Agent status: ${error.message || error.name || "network error"}`);
     }
-    await new Promise(resolve => window.setTimeout(resolve, 500));
+    await waitForAgentPollDelay(pollDelay, signal);
+    pollDelay = Math.min(pollDelay * 2, 8000);
   }
-  throw new Error("The Agent did not connect to this session in time. Keep it running and retry.");
+  throw new Error("The Host Agent did not reach the ready state within 30 seconds.");
 }
 
 function beginHostSessionFromLanding() {
@@ -2136,7 +2203,7 @@ function renderHostAgentInline() {
         ? "Starting Your Session"
         : "Ready to Create Session";
     copy = hostSessionStartError
-      ? `BridgeX Host Agent ${hostAgentStatus.version} is connected, but session creation did not complete.`
+      ? hostSessionStartError
       : hostSessionStarting || hostSessionRequested
         ? `BridgeX Host Agent ${hostAgentStatus.version} is running and the backend is reachable. Creating your session...`
         : `BridgeX Host Agent ${hostAgentStatus.version} is running and the backend is reachable.`;
@@ -2146,6 +2213,9 @@ function renderHostAgentInline() {
   } else if (hostAgentStatus.state === "backend-disconnected") {
     title = "Agent Disconnected";
     copy = "The Agent is running, but it cannot reach the BridgeX backend. Check your connection and retry.";
+  } else if (hostAgentStatus.state === "local-access-blocked") {
+    title = "Allow Local Network Access";
+    copy = "Your browser blocked access to the local Host Agent. Allow local-network access for this site in the browser, then retry.";
   } else if (hostAgentStatus.state === "not-running" || hostAgentStatus.state === "disconnected") {
     title = "Agent Installed but Not Running";
     copy = "Start BridgeX Agent in the background. The website will keep checking and continue when it connects.";
@@ -2182,7 +2252,7 @@ function renderHostAgentInline() {
   return `
     <section class="panel agent-inline-card" aria-live="polite">
       <span class="status-pill ${hostAgentStatus.state === "connected" ? "is-connected" :
-        ["outdated", "incompatible", "foreign-service", "backend-disconnected", "not-running", "disconnected"].includes(hostAgentStatus.state)
+        ["outdated", "incompatible", "foreign-service", "backend-disconnected", "local-access-blocked", "not-running", "disconnected"].includes(hostAgentStatus.state)
           ? "is-warning" : ""}">${escapeHtml(hostAgentStatus.state === "connected"
             ? "Agent connected" : hostAgentStatus.state.replaceAll("-", " "))}</span>
       <h3>${escapeHtml(title)}</h3>
@@ -2310,6 +2380,11 @@ function renderHostAgentPage() {
     statusLabel = "Backend disconnected";
     statusTitle = "Agent Disconnected";
     statusCopy = "The Agent is running, but it cannot reach the BridgeX backend. Check the connection and retry.";
+  } else if (hostAgentStatus.state === "local-access-blocked") {
+    statusClass = "is-warning";
+    statusLabel = "Local access blocked";
+    statusTitle = "Allow browser access to the local Agent";
+    statusCopy = "Your browser blocked local-network access. Allow local-network access for this site in the browser, then try again.";
   } else if (hostAgentStatus.state === "outdated") {
     statusClass = "is-warning";
     statusLabel = "Update required";
@@ -2352,6 +2427,8 @@ function renderHostAgentPage() {
     : ["checking", "not-detected", "waiting-installation"].includes(hostAgentStatus.state)
         ? ""
     : hostAgentStatus.state === "outdated"
+        ? `<button class="button button-secondary" type="button" data-action="retry-host-agent">Try again</button>`
+      : hostAgentStatus.state === "local-access-blocked"
         ? `<button class="button button-secondary" type="button" data-action="retry-host-agent">Try again</button>`
       : hostAgentStatus.state === "not-running" || hostAgentStatus.state === "disconnected" ||
           hostAgentStatus.state === "backend-disconnected"
@@ -3089,7 +3166,8 @@ function isHostAgentPage(page = currentRoute().page) {
 }
 
 async function refreshHostAgentStatus() {
-  if (hostAgentCheckPending || !isHostAgentPage() && !hostOnboardingVisible) {
+  if (document.hidden || hostAgentCheckPending ||
+      !isHostAgentPage() && !hostOnboardingVisible) {
     return;
   }
   hostAgentCheckPending = true;
@@ -3097,6 +3175,7 @@ async function refreshHostAgentStatus() {
     console.info("[Host Agent detection] Checking", HOST_AGENT_HEALTH_URL);
     let response = await fetch(HOST_AGENT_HEALTH_URL, {
       cache: "no-store",
+      targetAddressSpace: "local",
       signal: AbortSignal.timeout(1200)
     });
     let responseUrl = HOST_AGENT_HEALTH_URL;
@@ -3107,6 +3186,7 @@ async function refreshHostAgentStatus() {
       });
       response = await fetch(HOST_AGENT_STATUS_URL, {
         cache: "no-store",
+        targetAddressSpace: "local",
         signal: AbortSignal.timeout(1200)
       });
       responseUrl = HOST_AGENT_STATUS_URL;
@@ -3138,6 +3218,15 @@ async function refreshHostAgentStatus() {
       status: typeof agent.status === "string" ? agent.status.slice(0, 40) : null,
       backendStatus: typeof agent.backendStatus === "string"
         ? agent.backendStatus.slice(0, 40) : null,
+      backendHealthStatus: typeof agent.backendHealthStatus === "string"
+        ? agent.backendHealthStatus.slice(0, 40) : null,
+      phase: typeof agent.phase === "string" ? agent.phase.slice(0, 40) : null,
+      lastError: agent.lastError && typeof agent.lastError === "object" ? {
+        code: typeof agent.lastError.code === "string"
+          ? agent.lastError.code.slice(0, 48) : null,
+        message: typeof agent.lastError.message === "string"
+          ? agent.lastError.message.slice(0, 180) : null
+      } : null,
       capabilities: Array.isArray(agent.capabilities)
         ? agent.capabilities.filter(value => typeof value === "string")
           .slice(0, 20).map(value => value.slice(0, 80))
@@ -3203,7 +3292,7 @@ async function refreshHostAgentStatus() {
           version: agent.version
         };
         if (hostAgentStatus.state === "connected" &&
-            agent.backendStatus !== "connected") {
+            (agent.backendHealthStatus || agent.backendStatus) !== "connected") {
           hostAgentStatus = {
             state: "backend-disconnected",
             version: agent.version
@@ -3212,18 +3301,26 @@ async function refreshHostAgentStatus() {
         console.info("[Host Agent detection] Verification result", {
           verified: versionComparison >= 0,
           result: hostAgentStatus.state,
-          backendStatus: agent.backendStatus === "connected" ? "connected" : "disconnected"
+          backendStatus: agent.backendStatus === "connected" ? "connected" : "disconnected",
+          backendHealthStatus: (agent.backendHealthStatus || agent.backendStatus) === "connected"
+            ? "connected" : "disconnected"
         });
       }
     }
   } catch (error) {
+    const localAccessBlocked = error.name === "NotAllowedError" ||
+      error.name === "SecurityError" ||
+      /local network|private network/i.test(error.message || "");
     console.warn("[Host Agent detection] Connection result", {
       url: HOST_AGENT_HEALTH_URL,
       connected: false,
-      error: error && error.name ? error.name : "UnknownError"
+      error: error && error.name ? error.name : "UnknownError",
+      localAccessBlocked
     });
     hostAgentStatus = {
-      state: hostAgentLaunchRequested
+      state: localAccessBlocked
+        ? "local-access-blocked"
+        : hostAgentLaunchRequested
         ? "starting"
         : hostAgentPreviouslyConnected
           ? "disconnected"
@@ -3820,6 +3917,9 @@ function connectSessionSocket(role, code, expiresAt) {
   }
 
   closeSessionSocket();
+  if (role === "host" && hostAgentBridgeMode) {
+    reportHostAgentDiagnostic("socket_connect_attempt", { transport: "auto" });
+  }
   const socket = io(BACKEND_URL || undefined, { withCredentials: true });
   sessionSocket = socket;
   sessionSocketRole = role;
@@ -3830,6 +3930,12 @@ function connectSessionSocket(role, code, expiresAt) {
   }
 
   socket.on("connect", () => {
+    if (role === "host" && hostAgentBridgeMode) {
+      reportHostAgentDiagnostic("socket_connected", {
+        transport: socket.io.engine && socket.io.engine.transport
+          ? socket.io.engine.transport.name : "unknown"
+      });
+    }
     const savedSession = readSession();
     const eventName = role === "host"
       ? hostAgentBridgeMode ? "host:agent-join" : "host:join"
@@ -3844,11 +3950,11 @@ function connectSessionSocket(role, code, expiresAt) {
       : eventName === "participant:reconnect"
       ? { code, participantId: savedSession.participantId, participantToken: savedSession.participantToken }
       : { code, requestedPermission: savedSession && savedSession.requestedPermission || "view-only" };
-    socket.emit(eventName, payload, result => {
+    const handleJoinResult = (timeoutError, result) => {
       if (sessionSocket !== socket) {
         return;
       }
-      if (!result || !result.ok) {
+      if (timeoutError || !result || !result.ok) {
         if (role === "host" && result && ["not_found", "not_authorized", "expired"].includes(result.status)) {
           updateSocketSession(socket, result.status === "expired" ? "expired" : "ended", expiresAt);
           return;
@@ -3857,7 +3963,9 @@ function connectSessionSocket(role, code, expiresAt) {
           updateSocketSession(socket, "expired", expiresAt);
           return;
         }
-        const message = result && result.status === "session_full"
+        const message = timeoutError
+          ? "The real-time service did not acknowledge the session within 10 seconds."
+          : result && result.status === "session_full"
           ? "This session already has the maximum of 10 guests."
           : result && result.status === "rate_limited"
             ? "Too many attempts. Wait before trying again."
@@ -3868,12 +3976,22 @@ function connectSessionSocket(role, code, expiresAt) {
               : result && result.status === "denied"
                 ? "The host denied this request."
                 : "This code is no longer available.";
+        if (role === "host" && hostAgentBridgeMode) {
+          reportHostAgentDiagnostic("session_failed", {
+            code: timeoutError ? "session_join_timeout" :
+              result && result.status || "session_join_failed",
+            message
+          });
+        }
         setFormError(role === "host" ? "session" : "join", message);
         socket.disconnect();
         return;
       }
 
       if (role === "host") {
+        if (hostAgentBridgeMode) {
+          reportHostAgentDiagnostic("session_created");
+        }
         screenSharingAvailable = hostAgentExternalSession
           ? result.agentConnected === true
           : result.screenSharing === true;
@@ -3963,7 +4081,12 @@ function connectSessionSocket(role, code, expiresAt) {
       if (Array.isArray(result.messages)) {
         mergeChatHistory(result.messages);
       }
-    });
+    };
+    if (role === "host" && hostAgentBridgeMode) {
+      socket.timeout(10000).emit(eventName, payload, handleJoinResult);
+    } else {
+      socket.emit(eventName, payload, result => handleJoinResult(null, result));
+    }
   });
 
   socket.on("session:update", update => {
@@ -4378,7 +4501,12 @@ function connectSessionSocket(role, code, expiresAt) {
     }
   });
 
-  socket.on("disconnect", () => {
+  socket.on("disconnect", reason => {
+    if (sessionSocket === socket && role === "host" && hostAgentBridgeMode) {
+      reportHostAgentDiagnostic("socket_disconnected", {
+        message: String(reason || "disconnected").slice(0, 180)
+      });
+    }
     if (sessionSocket === socket && role === "host" && hostAgentBridgeMode) {
       hostAgentBridgeConnected = false;
       updateHostAgentState();
@@ -4388,9 +4516,23 @@ function connectSessionSocket(role, code, expiresAt) {
     }
   });
 
-  socket.on("connect_error", () => {
+  socket.on("connect_error", error => {
     if (sessionSocket === socket) {
-      setFormError(role === "host" ? "session" : "join", "Could not connect to the real-time service.");
+      const message = error && error.message
+        ? error.message.slice(0, 180) : "Unknown connection error";
+      if (role === "host" && hostAgentBridgeMode) {
+        const context = error && error.context && Number.isInteger(error.context.status)
+          ? `HTTP ${error.context.status}` : "";
+        reportHostAgentDiagnostic("socket_connect_error", {
+          code: error && error.type || error && error.name || "socket_connect_error",
+          message,
+          description: error && error.description
+            ? String(error.description).slice(0, 180) : "",
+          context
+        });
+      }
+      setFormError(role === "host" ? "session" : "join",
+        `Could not connect to the real-time service: ${message}`);
     }
   });
 }
@@ -5110,6 +5252,7 @@ if (window.bridgeXHost) {
   }
   if (typeof window.bridgeXHost.onAgentAttach === "function") {
     window.bridgeXHost.onAgentAttach(async handoff => {
+      reportHostAgentDiagnostic("session_create_requested");
       try {
         if (!handoff || typeof handoff.agentVersion !== "string" ||
             !/^\d+\.\d+\.\d+$/.test(handoff.agentVersion)) {
@@ -5117,7 +5260,8 @@ if (window.bridgeXHost) {
         }
         const response = await fetch(backendUrl(`/api/sessions/${encodeURIComponent(handoff.code)}`), {
           cache: "no-store",
-          credentials: "include"
+          credentials: "include",
+          signal: AbortSignal.timeout(10000)
         });
         if (!response.ok) {
           throw new Error("The requested BridgeX session is no longer available.");
@@ -5137,6 +5281,12 @@ if (window.bridgeXHost) {
         goTo("create");
         render();
       } catch (error) {
+        reportHostAgentDiagnostic("session_failed", {
+          code: error && error.name === "TimeoutError"
+            ? "session_lookup_timeout" : "session_lookup_failed",
+          message: error && error.message
+            ? error.message.slice(0, 180) : "Could not load the requested session."
+        });
         console.error("[Agent bridge] Could not attach to the website-created session:", error);
         hostAgentBridgeMode = true;
         hostAgentBridgeConnected = false;

@@ -62,12 +62,33 @@ app.set("trust proxy", 1);
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: (origin, callback) => callback(null, !origin || FRONTEND_ORIGINS.has(origin)),
+    origin: (origin, callback) => {
+      const allowed = !origin || FRONTEND_ORIGINS.has(origin);
+      if (!allowed) {
+        console.warn("[socket] rejected request", {
+          reason: "origin",
+          source: "cors",
+          origin: safeOriginForLog(origin)
+        });
+      }
+      callback(null, allowed);
+    },
     credentials: true
   },
   allowRequest: (request, callback) => {
     const origin = request.headers.origin;
     const allowed = isAllowedOrigin(origin, request);
+    let transport = "unknown";
+    try {
+      transport = new URL(request.url, "http://localhost")
+        .searchParams.get("transport") || transport;
+    } catch {
+      transport = "unknown";
+    }
+    console.info("[socket] connection attempt", {
+      origin: safeOriginForLog(origin),
+      transport
+    });
     if (!allowed) {
       console.warn("[socket] rejected connection", {
         reason: "origin",
@@ -79,7 +100,7 @@ const io = new Server(server, {
 });
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.APIKEY || "";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
-const HOST_AGENT_MINIMUM_VERSION = "1.1.0";
+const HOST_AGENT_MINIMUM_VERSION = "1.2.3";
 function compareHostAgentVersions(version, minimum) {
   const parse = value => {
     if (typeof value !== "string" || !/^\d+\.\d+\.\d+$/.test(value)) {
@@ -1108,15 +1129,23 @@ io.on("connection", socket => {
   socket.on("host:agent-join", (payload, acknowledge = () => {}) => {
     const code = String(payload && payload.code || "").toUpperCase();
     const token = payload && payload.token;
+    const agentVersion = payload && payload.agentVersion;
+    console.info("[socket] host-agent join attempt", {
+      origin: safeOriginForLog(socket.handshake.headers.origin),
+      agentVersion: typeof agentVersion === "string" &&
+        /^\d+\.\d+\.\d+$/.test(agentVersion) ? agentVersion : "invalid"
+    });
     const session = getActiveSession(code);
     if (!session || !session.agentTokenHash ||
         typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token) ||
         !crypto.timingSafeEqual(session.agentTokenHash, tokenHash(token))) {
-      console.warn("[socket] rejected host-agent join", { reason: "other" });
+      console.warn("[socket] rejected host-agent join", {
+        reason: "other",
+        origin: safeOriginForLog(socket.handshake.headers.origin)
+      });
       acknowledge({ ok: false, status: "not_authorized" });
       return;
     }
-    const agentVersion = payload && payload.agentVersion;
     const versionComparison = compareHostAgentVersions(
       agentVersion,
       HOST_AGENT_MINIMUM_VERSION
@@ -1126,7 +1155,8 @@ io.on("connection", socket => {
         reason: "version",
         agentVersion: typeof agentVersion === "string" &&
           /^\d+\.\d+\.\d+$/.test(agentVersion) ? agentVersion : "invalid",
-        minimumVersion: HOST_AGENT_MINIMUM_VERSION
+        minimumVersion: HOST_AGENT_MINIMUM_VERSION,
+        origin: safeOriginForLog(socket.handshake.headers.origin)
       });
       acknowledge({ ok: false, status: "incompatible_agent" });
       return;
@@ -1143,6 +1173,10 @@ io.on("connection", socket => {
     if (session.hostSocketId) {
       io.to(session.hostSocketId).emit("session:agent-state", { connected: true });
     }
+    console.info("[socket] host-agent joined", {
+      origin: safeOriginForLog(socket.handshake.headers.origin),
+      agentVersion
+    });
     acknowledge({
       ok: true,
       status: session.state,

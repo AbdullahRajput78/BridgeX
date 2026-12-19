@@ -20,7 +20,7 @@ values in source files or share them in logs.
 | --- | --- | --- | --- |
 | `NODE_ENV` | Yes | No | `production` |
 | `PORT` | No; Render assigns it | No | `RENDER-ASSIGNED` |
-| `PUBLIC_BACKEND_URL` | Yes | No | `https://REPLACE-WITH-YOUR-API-DOMAIN` |
+| `PUBLIC_BACKEND_URL` | Yes | No | `https://api.aabdullah.site` |
 | `FRONTEND_ORIGINS` | Yes for the separate website | No | `https://REPLACE-WITH-YOUR-WEBSITE-DOMAIN` |
 | `PUBLIC_FRONTEND_URL` | No; optional extra allowed origin | No | `https://REPLACE-WITH-AN-ADDITIONAL-FRONTEND-ORIGIN` |
 | `GEMINI_API_KEY` | No; required only for Gemini chat | Yes | `REPLACE-WITH-GEMINI-API-KEY` |
@@ -43,13 +43,11 @@ are marked Secure and require HTTPS.
 - Publish directory: `website`
 - Build command: **none**
 
-Before deploying, edit the production branch of `website/runtime-config.js` and
-replace its `backendUrl` placeholder with the public HTTPS URL of the Render API.
-This is the one website source line that must be changed before deployment:
-
-```js
-: "https://REPLACE-WITH-YOUR-BACKEND-URL";
-```
+The Netlify build must set `BRIDGEX_BACKEND_URL` to the public HTTPS Render API
+origin. For this deployment, use `https://api.aabdullah.site`. Render serves its
+own copy of `website/runtime-config.js` from the backend setting
+`PUBLIC_BACKEND_URL`; keep that setting on the same custom API origin so the
+Host Agent's API-hosted window loads Socket.IO same-origin.
 
 The matching Render values are:
 

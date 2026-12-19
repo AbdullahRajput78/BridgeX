@@ -14,9 +14,14 @@ function createAgentStatusServer({
   applicationId = "com.bridgex.hostagent",
   allowedOrigins,
   getAgentStatus = () => ({ backendStatus: "disconnected", displays: [] }),
-  attachSession = async () => {}
+  attachSession = async () => {},
+  onAttachError = () => {}
 }) {
   const origins = new Set(allowedOrigins);
+  const phases = new Set([
+    "idle", "attach_received", "creating_session", "connecting_socket",
+    "ready", "error"
+  ]);
   const capabilities = [
     "screen-capture",
     "remote-input",
@@ -39,7 +44,6 @@ function createAgentStatusServer({
     }
 
     headers["Access-Control-Allow-Origin"] = origin;
-    headers["Access-Control-Allow-Private-Network"] = "true";
     headers.Vary = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
 
     if (request.method === "OPTIONS") {
@@ -47,6 +51,9 @@ function createAgentStatusServer({
         response.writeHead(405, headers);
         response.end(JSON.stringify({ error: "method_not_allowed" }));
         return;
+      }
+      if (request.headers["access-control-request-private-network"] === "true") {
+        headers["Access-Control-Allow-Private-Network"] = "true";
       }
       headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
       headers["Access-Control-Allow-Headers"] = "Content-Type";
@@ -73,6 +80,16 @@ function createAgentStatusServer({
         version,
         status: "running",
         backendStatus: state.backendStatus === "connected" ? "connected" : "disconnected",
+        backendHealthStatus: state.backendHealthStatus === "connected"
+          ? "connected" : "disconnected",
+        phase: phases.has(state.phase) ? state.phase : "idle",
+        lastError: state.lastError &&
+          typeof state.lastError.code === "string" &&
+          typeof state.lastError.message === "string"
+          ? {
+            code: state.lastError.code.slice(0, 48),
+            message: state.lastError.message.replace(/[\r\n\t]/g, " ").slice(0, 180)
+          } : null,
         capabilities
       };
       if (pathname === "/status") {
@@ -141,6 +158,7 @@ function createAgentStatusServer({
       try {
         await attachSession({ code: payload.code.toUpperCase(), token: payload.token });
       } catch (error) {
+        onAttachError(error);
         const sessionBusy = error && error.code === "agent_session_busy";
         const statusCode = sessionBusy ? 409 : 503;
         const errorCode = sessionBusy ? "agent_session_busy" : "agent_unavailable";

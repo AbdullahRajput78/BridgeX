@@ -68,27 +68,37 @@ const HOST_AGENT_ALLOWED_ORIGINS = (configuredWebOrigins || HOST_ORIGIN)
     }
     return parsedOrigin.origin;
   });
+const HOST_AGENT_LOCAL_STATUS_ORIGINS = isProductionBuild
+  ? ["https://aabdullah.site", "https://www.aabdullah.site"]
+    .filter(origin => HOST_AGENT_ALLOWED_ORIGINS.includes(origin))
+  : HOST_AGENT_ALLOWED_ORIGINS;
 if (isProductionBuild && HOST_AGENT_ALLOWED_ORIGINS.length === 0) {
   throw new Error("Production Host Agent builds require at least one website origin.");
 }
+if (isProductionBuild && HOST_AGENT_LOCAL_STATUS_ORIGINS.length !== 2) {
+  throw new Error("Production Host Agent builds require both approved BridgeX website origins.");
+}
 const agentStatusServer = createAgentStatusServer({
   version: HOST_AGENT_VERSION,
-  allowedOrigins: HOST_AGENT_ALLOWED_ORIGINS,
+  allowedOrigins: HOST_AGENT_LOCAL_STATUS_ORIGINS,
   getAgentStatus: () => ({
-    backendStatus: agentSessionCode
-      ? agentSessionConnected ? "connected" : "disconnected"
-      : backendStatus,
+    backendStatus: backendSocketStatus,
+    backendHealthStatus: backendStatus,
+    phase: agentPhase,
+    lastError: agentLastError,
     sessionAttached: Boolean(agentSessionCode),
     sessionCode: agentSessionCode,
     displays: monitorInventory,
     selectedDisplayId
   }),
-  attachSession: queueAgentSession
+  attachSession: queueAgentSession,
+  onAttachError: handleAgentAttachError
 });
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 const STOP_SHORTCUT = "Control+Alt+Shift+S";
 const MAX_SESSION_HISTORY = 10;
 const BACKEND_HEALTH_CHECK_INTERVAL_MS = 15000;
+const AGENT_SESSION_START_TIMEOUT_MS = 30000;
 const BACKEND_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const remoteParticipants = new Map();
 const lastInputSequences = new Map();
@@ -124,6 +134,11 @@ let monitorRefreshPromise = null;
 let lastInputTimingLog = 0;
 let trayIconState = "idle";
 let backendStatus = "disconnected";
+let backendSocketStatus = "disconnected";
+let agentPhase = "idle";
+let agentLastError = null;
+let agentAttachReceivedAt = null;
+let agentSessionTimeoutTimer = null;
 let backendCheckTimer = null;
 let backendCheckInProgress = false;
 let backendRetryIndex = 0;
@@ -159,6 +174,70 @@ function logDiagnostic(event, details = {}) {
       code: error.code || error.name || "unknown"
     });
   }
+}
+
+function safeDiagnosticText(value, fallback = "Unknown error") {
+  return String(value || fallback).replace(/[\r\n\t]/g, " ").replace(/\s+/g, " ").slice(0, 180);
+}
+
+function safeDiagnosticCode(value) {
+  return typeof value === "string" && /^[a-z0-9_-]{1,48}$/i.test(value)
+    ? value : "unknown";
+}
+
+function publishAgentDiagnostics() {
+  if (!introWindow || introWindow.isDestroyed() ||
+      introWindow.webContents.isDestroyed() || introWindow.webContents.isLoading()) {
+    return;
+  }
+  introWindow.webContents.send("bridgex:agent-diagnostics", {
+    backendUrl: HOST_URL,
+    backendStatus: backendSocketStatus,
+    backendHealthStatus: backendStatus,
+    phase: agentPhase,
+    lastError: agentLastError,
+    logPath: diagnosticsLogPath()
+  });
+}
+
+function logAgentDiagnostic(event, details = {}) {
+  logDiagnostic(event, {
+    ...details,
+    backendUrl: HOST_URL,
+    elapsedMs: agentAttachReceivedAt === null
+      ? null : Math.max(0, Date.now() - agentAttachReceivedAt)
+  });
+}
+
+function setAgentError(code, message) {
+  agentPhase = "error";
+  agentLastError = {
+    code: safeDiagnosticCode(code),
+    message: safeDiagnosticText(message)
+  };
+  publishAgentDiagnostics();
+}
+
+function clearAgentSessionTimeout() {
+  if (agentSessionTimeoutTimer) {
+    clearTimeout(agentSessionTimeoutTimer);
+    agentSessionTimeoutTimer = null;
+  }
+}
+
+function handleAgentAttachError(error) {
+  const code = error && error.code === "agent_session_busy"
+    ? "agent_session_busy" : "agent_attach_rejected";
+  const message = code === "agent_session_busy"
+    ? "The Host Agent is already attached to another session."
+    : "The Host Agent could not accept this session handoff.";
+  if (code === "agent_session_busy" && agentSessionCode) {
+    logAgentDiagnostic("session_failed", { stage: "attach", code, message });
+    return;
+  }
+  clearAgentSessionTimeout();
+  setAgentError(code, message);
+  logAgentDiagnostic("session_failed", { stage: "attach", code, message });
 }
 
 function loadLocalState() {
@@ -429,6 +508,65 @@ function isTrustedSender(event) {
     return false;
   }
 }
+
+ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
+  if (!isTrustedSender(event) || !report || typeof report.event !== "string") {
+    return;
+  }
+  const allowedEvents = new Set([
+    "session_create_requested", "socket_connect_attempt", "socket_connected",
+    "socket_connect_error", "session_created", "session_failed",
+    "socket_disconnected"
+  ]);
+  if (!allowedEvents.has(report.event)) {
+    return;
+  }
+
+  const code = safeDiagnosticCode(report.code);
+  const message = safeDiagnosticText(report.message);
+  const description = safeDiagnosticText(report.description, "");
+  const context = safeDiagnosticText(report.context, "");
+  const transport = typeof report.transport === "string" &&
+    /^[a-z-]{1,24}$/i.test(report.transport) ? report.transport : "unknown";
+
+  if (report.event === "session_create_requested") {
+    agentPhase = "creating_session";
+    agentLastError = null;
+    logAgentDiagnostic("session_create_requested");
+  } else if (report.event === "socket_connect_attempt") {
+    agentPhase = "connecting_socket";
+    backendSocketStatus = "disconnected";
+    logAgentDiagnostic("socket_connect_attempt", { transport });
+  } else if (report.event === "socket_connected") {
+    backendSocketStatus = "connected";
+    logAgentDiagnostic("socket_connected", { transport });
+  } else if (report.event === "socket_connect_error") {
+    clearAgentSessionTimeout();
+    backendSocketStatus = "disconnected";
+    setAgentError(code, message);
+    logAgentDiagnostic("socket_connect_error", { code, message, description, context });
+  } else if (report.event === "session_created") {
+    clearAgentSessionTimeout();
+    backendSocketStatus = "connected";
+    agentSessionConnected = true;
+    agentPhase = "ready";
+    agentLastError = null;
+    logAgentDiagnostic("session_created");
+  } else if (report.event === "session_failed") {
+    clearAgentSessionTimeout();
+    setAgentError(code, message);
+    logAgentDiagnostic("session_failed", { code, message });
+  } else if (report.event === "socket_disconnected") {
+    clearAgentSessionTimeout();
+    backendSocketStatus = "disconnected";
+    if (agentSessionCode) {
+      setAgentError("socket_disconnected", "The realtime session connection was lost.");
+    }
+    logAgentDiagnostic("socket_disconnected", { reason: message });
+  }
+  updateTray();
+  publishAgentDiagnostics();
+});
 
 function controlIsActive() {
   return controlApproved && controlConnected && !viewOnly;
@@ -721,14 +859,33 @@ ipcMain.on("bridgex:session-state", (event, state) => {
 
   if (state.agentBridge === true && typeof state.code === "string" &&
       /^[A-Z0-9]{6}$/.test(state.code)) {
-    agentSessionCode = state.status === "ended" || state.status === "expired"
-      ? null : state.code;
+    const sessionEnded = state.status === "ended" || state.status === "expired";
+    agentSessionCode = sessionEnded ? null : state.code;
     agentSessionConnected = agentSessionCode !== null &&
       state.agentBridgeConnected === true;
+    if (agentSessionConnected) {
+      clearAgentSessionTimeout();
+      backendSocketStatus = "connected";
+      agentPhase = "ready";
+      agentLastError = null;
+    } else if (sessionEnded) {
+      clearAgentSessionTimeout();
+      backendSocketStatus = "disconnected";
+      if (agentPhase !== "error") {
+        agentPhase = "idle";
+        agentLastError = null;
+        agentAttachReceivedAt = null;
+      }
+    } else if (agentPhase !== "error") {
+      agentPhase = "connecting_socket";
+    }
   } else if (state.agentBridge === true) {
     agentSessionCode = null;
     agentSessionConnected = false;
+    backendSocketStatus = "disconnected";
+    setAgentError("invalid_session_state", "The Host Agent received invalid session state.");
   }
+  publishAgentDiagnostics();
 
   const nextParticipants = new Map();
   if (Array.isArray(state.participants)) {
@@ -1184,6 +1341,27 @@ function queueAgentSession(session) {
     throw error;
   }
 
+  agentAttachReceivedAt = Date.now();
+  clearAgentSessionTimeout();
+  agentPhase = "attach_received";
+  agentLastError = null;
+  backendSocketStatus = "disconnected";
+  logAgentDiagnostic("attach_received");
+  agentSessionTimeoutTimer = setTimeout(() => {
+    agentSessionTimeoutTimer = null;
+    if (agentPhase === "ready" || agentPhase === "error") {
+      return;
+    }
+    const code = "session_start_timeout";
+    const message = "The Host Agent did not complete session startup within 30 seconds.";
+    setAgentError(code, message);
+    logAgentDiagnostic("session_failed", {
+      stage: "startup_timeout",
+      code,
+      message
+    });
+  }, AGENT_SESSION_START_TIMEOUT_MS);
+  publishAgentDiagnostics();
   pendingAgentAttach = {
     code: session.code,
     token: session.token,
@@ -1194,9 +1372,15 @@ function queueAgentSession(session) {
   }
   const deliver = () => {
     if (!pendingAgentAttach || !mainWindow || mainWindow.isDestroyed()) {
+      setAgentError("agent_window_unavailable", "The Host Agent window is unavailable.");
+      logAgentDiagnostic("session_failed", {
+        stage: "handoff_delivery",
+        code: "agent_window_unavailable"
+      });
       return;
     }
     mainWindow.webContents.send("bridgex:attach-session", pendingAgentAttach);
+    logAgentDiagnostic("agent_handoff_delivered");
     pendingAgentAttach = null;
   };
   if (mainWindow.webContents.isLoading()) {
@@ -1235,7 +1419,32 @@ function createAgentRenderer() {
       deactivateControl();
     }
   });
-  mainWindow.webContents.on("render-process-gone", deactivateControl);
+  mainWindow.webContents.on("render-process-gone", (_event, details) => {
+    deactivateControl();
+    if (pendingAgentAttach || agentSessionCode) {
+      const message = "The Host Agent renderer stopped unexpectedly.";
+      setAgentError("renderer_gone", message);
+      logAgentDiagnostic("session_failed", {
+        stage: "renderer",
+        code: "renderer_gone",
+        reason: safeDiagnosticText(details && details.reason)
+      });
+    }
+  });
+  mainWindow.webContents.on("did-fail-load", (
+    _event, errorCode, errorDescription, _validatedURL, isMainFrame
+  ) => {
+    if (!isMainFrame || !pendingAgentAttach && !agentSessionCode) {
+      return;
+    }
+    const message = `The Host Agent website could not load (${errorDescription || errorCode}).`;
+    setAgentError("renderer_load_failed", message);
+    logAgentDiagnostic("session_failed", {
+      stage: "renderer_load",
+      code: "renderer_load_failed",
+      errorCode
+    });
+  });
   mainWindow.on("blur", () => {
     enqueueInput(releasePressedKeys);
   });
@@ -1258,6 +1467,7 @@ function createAgentRenderer() {
     }
   });
   mainWindow.loadURL(HOST_URL).catch(error => {
+    setAgentError("website_load_failed", "The Host Agent website could not be loaded.");
     logDiagnostic("website_load_failed", {
       backendUrl: HOST_URL,
       reason: error.name || "load_error",
@@ -1276,6 +1486,7 @@ function showAgentIntroWindow() {
       title: "BridgeX Host Agent",
       icon: path.join(__dirname, "assets", "bridgex.ico"),
       webPreferences: {
+        preload: path.join(__dirname, "agent-intro-preload.js"),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true
@@ -1291,8 +1502,12 @@ function showAgentIntroWindow() {
     introWindow.on("closed", () => {
       introWindow = null;
     });
+    introWindow.webContents.on("did-finish-load", publishAgentDiagnostics);
     introWindow.loadFile(path.join(__dirname, "agent-intro.html"), {
-      query: { backendUrl: HOST_URL }
+      query: {
+        backendUrl: HOST_URL,
+        logPath: diagnosticsLogPath()
+      }
     }).catch(error => {
       console.error("Could not load the Host Agent introduction:", error);
     });
@@ -1386,6 +1601,7 @@ async function checkBackendReachability() {
   } finally {
     backendStatus = nextStatus;
     updateTray();
+    publishAgentDiagnostics();
     backendCheckInProgress = false;
     scheduleBackendReachabilityCheck(retryDelay, retryReason);
   }
@@ -1533,6 +1749,7 @@ app.whenReady().then(() => {
 app.on("before-quit", () => {
   app.isQuitting = true;
   clearTimeout(backendCheckTimer);
+  clearAgentSessionTimeout();
   logDiagnostic("agent_stopping");
   if (credentialProtection) {
     credentialProtection.stop();

@@ -1656,7 +1656,7 @@ test("host onboarding does not mistake an unavailable status endpoint for an ins
 });
 
 test("host onboarding accepts a compatible running Agent and rejects an old version", async () => {
-  let agentVersion = "1.1.0";
+  let agentVersion = "1.2.3";
   await hostPage.route("http://127.0.0.1:43187/health", route => route.fulfill({
     status: 200,
     contentType: "application/json",
@@ -1684,7 +1684,7 @@ test("host onboarding accepts a compatible running Agent and rejects an old vers
   await expect(hostPage.locator(".agent-version")).toContainText("0.9.0");
 });
 
-test("host onboarding shows an error when starting a session takes over 90 seconds", async () => {
+test("host onboarding shows an error when starting a session takes over 30 seconds", async () => {
   await hostPage.clock.install();
   await hostPage.evaluate(() => delete window.bridgeXHost);
   await hostPage.route("http://127.0.0.1:43187/health", route => route.fulfill({
@@ -1694,7 +1694,7 @@ test("host onboarding shows an error when starting a session takes over 90 secon
       agent: "BridgeX Host Agent",
       applicationId: "com.bridgex.hostagent",
       apiVersion: 2,
-      version: "1.2.2",
+      version: "1.2.3",
       status: "running",
       backendStatus: "connected",
       capabilities: [
@@ -1710,9 +1710,9 @@ test("host onboarding shows an error when starting a session takes over 90 secon
   await hostPage.getByRole("button", { name: "Create Session" }).click();
   await expect(hostPage.locator(".agent-inline-card"))
     .toContainText("Starting session…");
-  await hostPage.clock.fastForward(90000);
+  await hostPage.clock.fastForward(30000);
   await expect(hostPage.locator(".agent-inline-card"))
-    .toContainText("Session creation timed out after 90 seconds");
+    .toContainText("Session creation timed out after 30 seconds");
 });
 
 test("host onboarding shows the session service error and allows retry", async () => {
@@ -1724,7 +1724,7 @@ test("host onboarding shows the session service error and allows retry", async (
       agent: "BridgeX Host Agent",
       applicationId: "com.bridgex.hostagent",
       apiVersion: 2,
-      version: "1.2.2",
+      version: "1.2.3",
       status: "running",
       backendStatus: "connected",
       capabilities: [

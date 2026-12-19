@@ -16,19 +16,37 @@
     main { max-width: 420px; margin: 0 auto; }
     h1 { margin: 0 0 18px; font-size: 24px; }
     p { margin: 12px 0; color: #4b5563; }
+    .diagnostic { overflow-wrap: anywhere; font-size: 13px; }
+    #agent-error { color: #b42318; }
   </style>
 </head>
 <body>
   <main>
     <h1>BridgeX Host Agent</h1>
     <p>The Agent runs in the background to provide screen sharing and host-approved remote control.</p>
-    <p id="backend-url"></p>
+    <p class="diagnostic" id="backend-url"></p>
+    <p class="diagnostic" id="agent-status"></p>
+    <p class="diagnostic" id="agent-error" role="alert" hidden></p>
+    <p class="diagnostic" id="agent-log"></p>
     <p>Create sessions, approve guests, and manage permissions on the BridgeX website.</p>
     <p>Close this window to keep the Agent in the system tray. Choose <strong>Quit BridgeX Host Agent</strong> in the tray to exit.</p>
   </main>
   <script>
-    const backendUrl = new URLSearchParams(location.search).get("backendUrl");
-    document.querySelector("#backend-url").textContent = `Backend: ${backendUrl || "Unavailable"}`;
+    const query = new URLSearchParams(location.search);
+    document.querySelector("#backend-url").textContent =
+      `Backend: ${query.get("backendUrl") || "Unavailable"}`;
+    document.querySelector("#agent-log").textContent =
+      `Log file: ${query.get("logPath") || "Unavailable"}`;
+    window.bridgeXAgent.onDiagnostics(state => {
+      document.querySelector("#backend-url").textContent = `Backend: ${state.backendUrl}`;
+      document.querySelector("#agent-status").textContent =
+        `Phase: ${state.phase} · Socket.IO: ${state.backendStatus} · Health API: ${state.backendHealthStatus}`;
+      const errorElement = document.querySelector("#agent-error");
+      errorElement.hidden = !state.lastError;
+      errorElement.textContent = state.lastError
+        ? `Error (${state.lastError.code}): ${state.lastError.message}` : "";
+      document.querySelector("#agent-log").textContent = `Log file: ${state.logPath}`;
+    });
   </script>
 </body>
 </html>
