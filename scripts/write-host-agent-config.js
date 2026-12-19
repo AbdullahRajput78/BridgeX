@@ -1,11 +1,14 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const backendValue = (process.env.BRIDGEX_BACKEND_URL || "").trim();
-const originsValue = (process.env.BRIDGEX_WEB_ORIGINS || "").trim();
 const allowLoopbackHttp = process.argv.includes("--allow-loopback");
-if (!backendValue || !originsValue) {
-  throw new Error("Set BRIDGEX_BACKEND_URL and BRIDGEX_WEB_ORIGINS before building the Host Agent.");
+const DEFAULT_PRODUCTION_BACKEND_URL = "https://REPLACE-WITH-YOUR-BACKEND-URL";
+const backendValue = (process.env.BRIDGEX_BACKEND_URL ||
+  (allowLoopbackHttp ? "http://localhost:3000" : DEFAULT_PRODUCTION_BACKEND_URL)).trim();
+const originsValue = (process.env.BRIDGEX_WEB_ORIGINS ||
+  (allowLoopbackHttp ? "http://localhost:3000" : "")).trim();
+if (!originsValue) {
+  throw new Error("Set BRIDGEX_WEB_ORIGINS before building the Host Agent.");
 }
 
 function requireOrigin(value, name) {
