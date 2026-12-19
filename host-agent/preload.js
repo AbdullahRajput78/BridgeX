@@ -71,7 +71,13 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
     const listener = (_event, session) => {
       if (session && typeof session.code === "string" &&
           typeof session.token === "string") {
-        callback(session);
+        callback({
+          code: session.code,
+          token: session.token,
+          agentVersion: typeof session.agentVersion === "string" &&
+            /^\d+\.\d+\.\d+$/.test(session.agentVersion)
+            ? session.agentVersion : null
+        });
       }
     };
     ipcRenderer.on("bridgex:attach-session", listener);

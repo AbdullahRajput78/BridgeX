@@ -99,8 +99,12 @@ let hostAgentExternalSession = false;
 let hostAgentBridgeMode = false;
 let hostAgentBridgeConnected = false;
 let hostAgentBridgeToken = null;
+let hostAgentBridgeVersion = null;
 if (window.bridgeXHost) {
   hostAgentBridgeToken = sessionStorage.getItem("bridgex-agent-token");
+  const savedAgentVersion = sessionStorage.getItem("bridgex-agent-version");
+  hostAgentBridgeVersion = savedAgentVersion &&
+    /^\d+\.\d+\.\d+$/.test(savedAgentVersion) ? savedAgentVersion : null;
   hostAgentBridgeMode = typeof hostAgentBridgeToken === "string" &&
     /^[a-f0-9]{64}$/i.test(hostAgentBridgeToken);
 }
@@ -2024,7 +2028,7 @@ async function startSession({ requireAgent = false } = {}) {
 }
 
 async function waitForAgentSession(code) {
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 110000;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(HOST_AGENT_STATUS_URL, {
@@ -2201,11 +2205,29 @@ function landingPage() {
 
 function renderHostAgentPage() {
   const release = hostAgentRelease;
-  const version = release && release.version || HOST_AGENT_MINIMUM_VERSION;
+  const version = release && !release.error && typeof release.version === "string"
+    ? release.version : null;
   const downloadAvailable = Boolean(release && release.downloadAvailable && release.downloadUrl);
+  const downloadStatus = !release
+    ? "Checking availability"
+    : release.error
+      ? "Download information unavailable"
+      : downloadAvailable ? "Download available" : "Installer unavailable";
+  const downloadStatusClass = downloadAvailable ? "is-connected"
+    : release && release.error ? "is-warning" : "";
+  const downloadMessage = !release
+    ? "Checking the BridgeX backend for the Windows installer."
+    : release.error
+      ? "Could not load download information. Check your connection and try again."
+      : downloadAvailable
+        ? "The latest Windows installer is available."
+        : "The installer has not been built or published yet.";
   const downloadButton = downloadAvailable
-    ? `<a class="button button-primary" href="${escapeHtml(release.downloadUrl)}">Download for Windows</a>`
-    : `<button class="button button-primary" type="button" disabled>Installer not available</button>`;
+    ? `<a class="button button-primary" href="${escapeHtml(release.downloadUrl)}">Download for Windows (64-bit)</a>`
+    : `<button class="button button-primary" type="button" disabled>Download for Windows (64-bit)</button>`;
+  const retryDownloadButton = release && release.error
+    ? `<button class="button button-secondary" type="button" data-action="retry-host-agent">Retry</button>`
+    : "";
   let statusClass = "";
   let statusLabel = "Checking for agent";
   let statusTitle = "Checking for BridgeX Host Agent";
@@ -2261,41 +2283,44 @@ function renderHostAgentPage() {
   const actions = hostAgentStatus.state === "connected"
     ? `<button class="button button-primary" type="button" data-action="create-host-session">Create Session</button>`
     : ["checking", "not-detected", "waiting-installation"].includes(hostAgentStatus.state)
-      ? downloadButton
+        ? ""
     : hostAgentStatus.state === "outdated"
-      ? `${downloadButton}<button class="button button-secondary" type="button" data-action="retry-host-agent">Try again</button>`
+        ? `<button class="button button-secondary" type="button" data-action="retry-host-agent">Try again</button>`
       : hostAgentStatus.state === "not-running" || hostAgentStatus.state === "disconnected" ||
           hostAgentStatus.state === "backend-disconnected"
         ? `<a class="button button-secondary" data-action="launch-host-agent" href="bridgex-agent://background/">Start Agent in Background</a>
            <button class="button button-primary" type="button" data-action="retry-host-agent">Try again</button>`
         : hostAgentStatus.state === "unverified"
-          ? `<button class="button button-secondary" type="button" data-action="retry-host-agent">Try again</button>${downloadButton}`
-          : `${downloadButton}
-             <button class="button button-secondary" type="button" data-action="confirm-agent-installed">I installed it — try again</button>
+            ? `<button class="button button-secondary" type="button" data-action="retry-host-agent">Try again</button>`
+            : `<button class="button button-secondary" type="button" data-action="confirm-agent-installed">I installed it — try again</button>
              <a class="button button-quiet" data-action="launch-host-agent" href="bridgex-agent://background/">Start installed Agent</a>`;
 
   return `
     <section class="page-wrap info-page host-agent-page">
       <div class="page-heading">
         <p class="eyebrow">Host setup</p>
-        <h1>Connect the BridgeX Host Agent</h1>
-        <p class="page-description">The Windows Host Agent enables monitor selection, screen capture, and host-approved remote input. BridgeX never approves a guest or starts control automatically.</p>
-      </div>
+          <h1>Download BridgeX Host Agent</h1>
+          <p class="page-description">Install the 64-bit Windows Host Agent for monitor selection, protected screen sharing, and host-approved remote input.</p>
+        </div>
+        <section class="panel agent-download-card" aria-live="polite">
+          <span class="status-pill ${downloadStatusClass}" role="status">${downloadStatus}</span>
+          <h2>Windows installer</h2>
+          <p class="panel-copy">Current version: <strong>${version ? escapeHtml(version) : release && release.error ? "Unavailable" : "Loading…"}</strong></p>
+          <div class="agent-actions">${downloadButton}${retryDownloadButton}</div>
+          <p class="agent-download-note" role="status">${downloadMessage}</p>
+      </section>
       <section class="panel agent-status-card" aria-live="polite">
         <span class="status-pill ${statusClass}">${escapeHtml(statusLabel)}</span>
         <h2>${escapeHtml(statusTitle)}</h2>
         <p class="panel-copy">${escapeHtml(statusCopy)}</p>
         ${hostAgentStatus.version ? `<p class="agent-version">Detected version: <strong>${escapeHtml(hostAgentStatus.version)}</strong></p>` : ""}
         <div class="agent-actions">${actions}</div>
-        ${!downloadAvailable ? `<p class="agent-download-note" role="status">${release && release.error
-          ? "Download information is unavailable because the BridgeX backend could not be reached."
-          : "The installer has not been built or published yet. A release URL can be configured by the BridgeX administrator."}</p>` : ""}
         ${hostAgentStatus.state === "checking" ? `<p class="agent-poll-note">This page retries detection automatically.</p>` : ""}
         <p class="form-error" data-error="create" role="alert"></p>
       </section>
       <section class="panel">
         <h2>Install on Windows</h2>
-        <p class="panel-copy">Current release: ${escapeHtml(version)} · Supported: Windows 10 and Windows 11 (64-bit)</p>
+        <p class="panel-copy">Supported: Windows 10 and Windows 11 (64-bit)</p>
         <ol class="agent-install-steps">
           <li>Download and run the BridgeX Host Agent installer.</li>
           <li>Complete setup, then open BridgeX Host Agent once from the Windows Start menu. It runs in the background and appears in the system tray.</li>
@@ -3536,7 +3561,9 @@ function updateSocketSession(socket, status, expiresAt, endReason, endedBy, part
       updateHostAgentState();
       hostAgentBridgeMode = false;
       hostAgentBridgeToken = null;
+      hostAgentBridgeVersion = null;
       sessionStorage.removeItem("bridgex-agent-token");
+      sessionStorage.removeItem("bridgex-agent-version");
     }
     if (sessionSocketRole === "host") {
       hostAgentExternalAttached = false;
@@ -3742,7 +3769,11 @@ function connectSessionSocket(role, code, expiresAt) {
       : role === "remote" && savedSession?.participantId && savedSession?.participantToken
         ? "participant:reconnect" : "request:access";
     const payload = eventName === "host:agent-join"
-      ? { code, token: hostAgentBridgeToken }
+      ? {
+        code,
+        token: hostAgentBridgeToken,
+        agentVersion: hostAgentBridgeVersion
+      }
       : eventName === "participant:reconnect"
       ? { code, participantId: savedSession.participantId, participantToken: savedSession.participantToken }
       : { code, requestedPermission: savedSession && savedSession.requestedPermission || "view-only" };
@@ -3763,6 +3794,8 @@ function connectSessionSocket(role, code, expiresAt) {
           ? "This session already has the maximum of 10 guests."
           : result && result.status === "rate_limited"
             ? "Too many attempts. Wait before trying again."
+            : result && result.status === "incompatible_agent"
+              ? `Update BridgeX Host Agent to version ${hostAgentRelease && hostAgentRelease.minimumCompatibleVersion || HOST_AGENT_MINIMUM_VERSION} or newer, then retry.`
             : role === "host"
               ? "Could not authenticate the host session. Create a new access code."
               : result && result.status === "denied"
@@ -5011,6 +5044,10 @@ if (window.bridgeXHost) {
   if (typeof window.bridgeXHost.onAgentAttach === "function") {
     window.bridgeXHost.onAgentAttach(async handoff => {
       try {
+        if (!handoff || typeof handoff.agentVersion !== "string" ||
+            !/^\d+\.\d+\.\d+$/.test(handoff.agentVersion)) {
+          throw new Error("The Host Agent did not provide a valid version.");
+        }
         const response = await fetch(backendUrl(`/api/sessions/${encodeURIComponent(handoff.code)}`), {
           cache: "no-store",
           credentials: "include"
@@ -5021,7 +5058,9 @@ if (window.bridgeXHost) {
         const sessionInfo = await response.json();
         hostAgentBridgeMode = true;
         hostAgentBridgeToken = handoff.token;
+        hostAgentBridgeVersion = handoff.agentVersion;
         sessionStorage.setItem("bridgex-agent-token", handoff.token);
+        sessionStorage.setItem("bridgex-agent-version", handoff.agentVersion);
         saveSession({
           code: handoff.code,
           status: sessionInfo.status === "approved" ? "approved" : "waiting",
@@ -5035,7 +5074,9 @@ if (window.bridgeXHost) {
         hostAgentBridgeMode = true;
         hostAgentBridgeConnected = false;
         hostAgentBridgeToken = null;
+        hostAgentBridgeVersion = null;
         sessionStorage.removeItem("bridgex-agent-token");
+        sessionStorage.removeItem("bridgex-agent-version");
         window.bridgeXHost.setSessionState({
           approved: false,
           pending: false,

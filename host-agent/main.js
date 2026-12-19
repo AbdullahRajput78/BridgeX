@@ -24,17 +24,23 @@ const packagedConfigPath = path.join(__dirname, "deployment-config.json");
 const packagedConfig = app.isPackaged && fs.existsSync(packagedConfigPath)
   ? JSON.parse(fs.readFileSync(packagedConfigPath, "utf8"))
   : {};
-const configuredHostUrl = process.env.BRIDGEX_BACKEND_URL ||
-  packagedConfig.backendUrl ||
-  (app.isPackaged ? "" : "http://localhost:3000");
+if (app.isPackaged &&
+    !["development", "production"].includes(packagedConfig.environment)) {
+  throw new Error("This Host Agent build is missing a valid deployment configuration.");
+}
+const configuredHostUrl = process.env.BRIDGEX_BACKEND_URL === undefined
+  ? packagedConfig.backendUrl || (app.isPackaged ? "" : "http://localhost:3000")
+  : process.env.BRIDGEX_BACKEND_URL.trim();
 if (!configuredHostUrl) {
   throw new Error("This Host Agent build is missing its deployment configuration. Reinstall a configured release.");
 }
 const parsedHostUrl = new URL(configuredHostUrl);
 const isLoopbackBackend = ["localhost", "127.0.0.1", "::1"].includes(parsedHostUrl.hostname);
+const isProductionBuild = app.isPackaged && packagedConfig.environment === "production";
 if ((parsedHostUrl.protocol !== "https:" &&
      !(parsedHostUrl.protocol === "http:" && isLoopbackBackend)) ||
-    parsedHostUrl.username || parsedHostUrl.password) {
+    parsedHostUrl.username || parsedHostUrl.password ||
+    isProductionBuild && isLoopbackBackend) {
   throw new Error("BRIDGEX_BACKEND_URL must be an HTTPS origin (or loopback HTTP for development).");
 }
 const HOST_URL = parsedHostUrl.origin;
@@ -42,20 +48,29 @@ const HOST_ORIGIN = parsedHostUrl.origin;
 const HOST_AGENT_PROTOCOL = "bridgex-agent";
 const HOST_AGENT_STATUS_PORT = 43187;
 const HOST_AGENT_VERSION = require("./package.json").version;
-const HOST_AGENT_ALLOWED_ORIGINS = (process.env.BRIDGEX_WEB_ORIGINS ||
-  (Array.isArray(packagedConfig.webOrigins) ? packagedConfig.webOrigins.join(",") : "") ||
-  HOST_ORIGIN)
+const configuredWebOrigins = process.env.BRIDGEX_WEB_ORIGINS === undefined
+  ? Array.isArray(packagedConfig.webOrigins) ? packagedConfig.webOrigins.join(",") : ""
+  : process.env.BRIDGEX_WEB_ORIGINS.trim();
+if (!configuredWebOrigins && app.isPackaged) {
+  throw new Error("This Host Agent build is missing its website-origin allow-list.");
+}
+const HOST_AGENT_ALLOWED_ORIGINS = (configuredWebOrigins || HOST_ORIGIN)
   .split(",")
   .map(origin => {
     const parsedOrigin = new URL(origin.trim());
+    const isLoopbackOrigin = ["localhost", "127.0.0.1", "::1"].includes(parsedOrigin.hostname);
     if (parsedOrigin.origin !== origin.trim() ||
         (parsedOrigin.protocol !== "https:" &&
          !(parsedOrigin.protocol === "http:" &&
-           ["localhost", "127.0.0.1"].includes(parsedOrigin.hostname)))) {
+           isLoopbackOrigin)) ||
+        isProductionBuild && isLoopbackOrigin) {
       throw new Error("BRIDGEX_WEB_ORIGINS must contain exact HTTPS origins (or loopback HTTP for development).");
     }
     return parsedOrigin.origin;
   });
+if (isProductionBuild && HOST_AGENT_ALLOWED_ORIGINS.length === 0) {
+  throw new Error("Production Host Agent builds require at least one website origin.");
+}
 const agentStatusServer = createAgentStatusServer({
   version: HOST_AGENT_VERSION,
   allowedOrigins: HOST_AGENT_ALLOWED_ORIGINS,
@@ -73,6 +88,8 @@ const agentStatusServer = createAgentStatusServer({
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 const STOP_SHORTCUT = "Control+Alt+Shift+S";
 const MAX_SESSION_HISTORY = 10;
+const BACKEND_HEALTH_CHECK_INTERVAL_MS = 15000;
+const BACKEND_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const remoteParticipants = new Map();
 const lastInputSequences = new Map();
 const pressedKeysByParticipant = new Map();
@@ -107,6 +124,10 @@ let monitorRefreshPromise = null;
 let lastInputTimingLog = 0;
 let trayIconState = "idle";
 let backendStatus = "disconnected";
+let backendCheckTimer = null;
+let backendCheckInProgress = false;
+let backendRetryIndex = 0;
+let backendConnectionAttempt = 0;
 let agentSessionCode = null;
 let agentSessionConnected = false;
 let pendingAgentAttach = null;
@@ -118,6 +139,26 @@ keyboard.config.autoDelayMs = 0;
 
 function historyFilePath() {
   return path.join(app.getPath("userData"), "session-history.json");
+}
+
+function diagnosticsLogPath() {
+  return path.join(app.getPath("userData"), "bridgex-host-agent.log");
+}
+
+function logDiagnostic(event, details = {}) {
+  const entry = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    event,
+    ...details
+  });
+  try {
+    fs.mkdirSync(path.dirname(diagnosticsLogPath()), { recursive: true });
+    fs.appendFileSync(diagnosticsLogPath(), `${entry}\n`, "utf8");
+  } catch (error) {
+    console.error("[Host Agent diagnostics] Could not write the diagnostic log.", {
+      code: error.code || error.name || "unknown"
+    });
+  }
 }
 
 function loadLocalState() {
@@ -185,6 +226,22 @@ function updateTray() {
       click: () => {
         shell.openExternal(HOST_AGENT_ALLOWED_ORIGINS[0] || HOST_URL).catch(error => {
           console.error("[Host Agent] Could not open the BridgeX website:", error);
+        });
+      }
+    },
+    {
+      label: `Open diagnostics log (${diagnosticsLogPath()})`,
+      click: () => {
+        shell.openPath(diagnosticsLogPath()).then(error => {
+          if (error) {
+            console.error("[Host Agent diagnostics] Could not open the diagnostic log.", {
+              reason: error
+            });
+          }
+        }).catch(error => {
+          console.error("[Host Agent diagnostics] Could not open the diagnostic log.", {
+            reason: error.name || "unknown"
+          });
         });
       }
     },
@@ -1127,7 +1184,11 @@ function queueAgentSession(session) {
     throw error;
   }
 
-  pendingAgentAttach = { code: session.code, token: session.token };
+  pendingAgentAttach = {
+    code: session.code,
+    token: session.token,
+    agentVersion: HOST_AGENT_VERSION
+  };
   if (!mainWindow || mainWindow.isDestroyed()) {
     createAgentRenderer();
   }
@@ -1197,7 +1258,11 @@ function createAgentRenderer() {
     }
   });
   mainWindow.loadURL(HOST_URL).catch(error => {
-    console.error(`Could not load ${HOST_URL}:`, error);
+    logDiagnostic("website_load_failed", {
+      backendUrl: HOST_URL,
+      reason: error.name || "load_error",
+      message: String(error.message || "unknown error").slice(0, 200)
+    });
   });
 }
 
@@ -1237,23 +1302,84 @@ function showAgentIntroWindow() {
   introWindow.focus();
 }
 
+function nextBackendRetryDelay() {
+  const delay = BACKEND_RETRY_DELAYS_MS[
+    Math.min(backendRetryIndex, BACKEND_RETRY_DELAYS_MS.length - 1)
+  ];
+  backendRetryIndex += 1;
+  return delay;
+}
+
+function scheduleBackendReachabilityCheck(delay, reason) {
+  clearTimeout(backendCheckTimer);
+  logDiagnostic("backend_retry_scheduled", {
+    retryInMs: delay,
+    reason
+  });
+  backendCheckTimer = setTimeout(() => {
+    backendCheckTimer = null;
+    checkBackendReachability();
+  }, delay);
+}
+
 async function checkBackendReachability() {
+  if (backendCheckInProgress || app.isQuitting) {
+    return;
+  }
+  backendCheckInProgress = true;
+  const attempt = ++backendConnectionAttempt;
   let nextStatus = "disconnected";
+  let retryDelay = BACKEND_HEALTH_CHECK_INTERVAL_MS;
+  let retryReason = "healthy_check";
+  logDiagnostic("backend_connection_attempt", {
+    attempt,
+    backendUrl: HOST_URL
+  });
   try {
     const response = await fetch(new URL("/api/health", HOST_URL), {
       cache: "no-store",
       signal: AbortSignal.timeout(2500)
     });
-    if (response.ok) {
+    if (!response.ok) {
+      retryDelay = nextBackendRetryDelay();
+      retryReason = `http_${response.status}`;
+      logDiagnostic("backend_connection_failed", {
+        attempt,
+        reason: retryReason,
+        httpStatus: response.status
+      });
+    } else {
       const body = await response.json();
-      nextStatus = body.status === "ok" ? "connected" : "disconnected";
+      if (body && body.status === "ok") {
+        nextStatus = "connected";
+        backendRetryIndex = 0;
+        logDiagnostic("backend_connection_succeeded", {
+          attempt,
+          httpStatus: response.status
+        });
+      } else {
+        retryDelay = nextBackendRetryDelay();
+        retryReason = "unexpected_health_response";
+        logDiagnostic("backend_connection_failed", {
+          attempt,
+          reason: retryReason,
+          httpStatus: response.status
+        });
+      }
     }
-  } catch {
-    nextStatus = "disconnected";
-  }
-  if (backendStatus !== nextStatus) {
+  } catch (error) {
+    retryDelay = nextBackendRetryDelay();
+    retryReason = error.name || "request_error";
+    logDiagnostic("backend_connection_failed", {
+      attempt,
+      reason: retryReason,
+      message: String(error.message || "unknown error").slice(0, 200)
+    });
+  } finally {
     backendStatus = nextStatus;
     updateTray();
+    backendCheckInProgress = false;
+    scheduleBackendReachabilityCheck(retryDelay, retryReason);
   }
 }
 
@@ -1299,19 +1425,32 @@ app.whenReady().then(() => {
   }
   app.setName("BridgeX Host Agent");
   app.setAppUserModelId("com.bridgex.hostagent");
+  logDiagnostic("agent_started", {
+    version: HOST_AGENT_VERSION,
+    backendUrl: HOST_URL,
+    websiteOrigins: HOST_AGENT_ALLOWED_ORIGINS,
+    diagnosticsLogPath: diagnosticsLogPath()
+  });
   agentStatusServer.on("error", error => {
+    logDiagnostic("local_status_server_failed", {
+      address: "127.0.0.1",
+      port: HOST_AGENT_STATUS_PORT,
+      reason: error.code || error.name || "listen_error"
+    });
     console.error("[Host Agent status] Could not start local status service.", {
       address: "127.0.0.1",
       port: HOST_AGENT_STATUS_PORT,
-      code: error.code,
-      message: error.message
+      code: error.code || error.name
     });
   });
   agentStatusServer.listen(HOST_AGENT_STATUS_PORT, "127.0.0.1", () => {
+    logDiagnostic("local_status_server_started", {
+      address: "127.0.0.1",
+      port: HOST_AGENT_STATUS_PORT
+    });
     console.info(`[Host Agent status] Listening on http://127.0.0.1:${HOST_AGENT_STATUS_PORT}/health`);
   });
   checkBackendReachability();
-  setInterval(checkBackendReachability, 15000);
   loadLocalState();
   const cdpPort = process.env.BRIDGEX_CDP_PORT === undefined
     ? 9222 : Number(process.env.BRIDGEX_CDP_PORT);
@@ -1385,6 +1524,8 @@ app.whenReady().then(() => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
+  clearTimeout(backendCheckTimer);
+  logDiagnostic("agent_stopping");
   if (credentialProtection) {
     credentialProtection.stop();
   }

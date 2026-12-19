@@ -31,6 +31,16 @@ const FRONTEND_ORIGINS = new Set(
     .filter(Boolean)
     .map(origin => new URL(origin).origin)
 );
+function safeOriginForLog(origin) {
+  if (typeof origin !== "string") {
+    return "none";
+  }
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return "invalid";
+  }
+}
 const isAllowedOrigin = (origin, request) => {
   if (!origin || FRONTEND_ORIGINS.has(origin)) {
     return true;
@@ -55,12 +65,40 @@ const io = new Server(server, {
     origin: (origin, callback) => callback(null, !origin || FRONTEND_ORIGINS.has(origin)),
     credentials: true
   },
-  allowRequest: (request, callback) =>
-    callback(null, isAllowedOrigin(request.headers.origin, request))
+  allowRequest: (request, callback) => {
+    const origin = request.headers.origin;
+    const allowed = isAllowedOrigin(origin, request);
+    if (!allowed) {
+      console.warn("[socket] rejected connection", {
+        reason: "origin",
+        origin: safeOriginForLog(origin)
+      });
+    }
+    callback(null, allowed);
+  }
 });
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.APIKEY || "";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
 const HOST_AGENT_MINIMUM_VERSION = "1.1.0";
+function compareHostAgentVersions(version, minimum) {
+  const parse = value => {
+    if (typeof value !== "string" || !/^\d+\.\d+\.\d+$/.test(value)) {
+      return null;
+    }
+    return value.split(".").map(Number);
+  };
+  const versionParts = parse(version);
+  const minimumParts = parse(minimum);
+  if (!versionParts || !minimumParts) {
+    return null;
+  }
+  for (let index = 0; index < versionParts.length; index += 1) {
+    if (versionParts[index] !== minimumParts[index]) {
+      return versionParts[index] > minimumParts[index] ? 1 : -1;
+    }
+  }
+  return 0;
+}
 function getHostAgentVersion() {
   try {
     return require("../host-agent/package.json").version;
@@ -1074,7 +1112,23 @@ io.on("connection", socket => {
     if (!session || !session.agentTokenHash ||
         typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token) ||
         !crypto.timingSafeEqual(session.agentTokenHash, tokenHash(token))) {
+      console.warn("[socket] rejected host-agent join", { reason: "other" });
       acknowledge({ ok: false, status: "not_authorized" });
+      return;
+    }
+    const agentVersion = payload && payload.agentVersion;
+    const versionComparison = compareHostAgentVersions(
+      agentVersion,
+      HOST_AGENT_MINIMUM_VERSION
+    );
+    if (versionComparison === null || versionComparison < 0) {
+      console.warn("[socket] rejected host-agent join", {
+        reason: "version",
+        agentVersion: typeof agentVersion === "string" &&
+          /^\d+\.\d+\.\d+$/.test(agentVersion) ? agentVersion : "invalid",
+        minimumVersion: HOST_AGENT_MINIMUM_VERSION
+      });
+      acknowledge({ ok: false, status: "incompatible_agent" });
       return;
     }
 
