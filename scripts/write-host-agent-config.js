@@ -16,7 +16,17 @@ const originsValue = (process.env.BRIDGEX_WEB_ORIGINS === undefined
   : process.env.BRIDGEX_WEB_ORIGINS).trim();
 
 if (!backendValue) {
-  throw new Error("BRIDGEX_BACKEND_URL cannot be empty for a Host Agent build.");
+  throw new Error(
+    allowLoopbackHttp
+      ? "BRIDGEX_BACKEND_URL cannot be empty for a development Host Agent build."
+      : "Production BRIDGEX_BACKEND_URL is missing. Set it to the production HTTPS origin."
+  );
+}
+if (/REPLACE-WITH/i.test(backendValue)) {
+  throw new Error("BRIDGEX_BACKEND_URL still contains a REPLACE-WITH placeholder.");
+}
+if (!allowLoopbackHttp && /localhost/i.test(backendValue)) {
+  throw new Error("Production BRIDGEX_BACKEND_URL must not contain localhost.");
 }
 if (!originsValue) {
   throw new Error("BRIDGEX_WEB_ORIGINS cannot be empty for a Host Agent build.");

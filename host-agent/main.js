@@ -1291,7 +1291,9 @@ function showAgentIntroWindow() {
     introWindow.on("closed", () => {
       introWindow = null;
     });
-    introWindow.loadFile(path.join(__dirname, "agent-intro.html")).catch(error => {
+    introWindow.loadFile(path.join(__dirname, "agent-intro.html"), {
+      query: { backendUrl: HOST_URL }
+    }).catch(error => {
       console.error("Could not load the Host Agent introduction:", error);
     });
   }
@@ -1314,7 +1316,8 @@ function scheduleBackendReachabilityCheck(delay, reason) {
   clearTimeout(backendCheckTimer);
   logDiagnostic("backend_retry_scheduled", {
     retryInMs: delay,
-    reason
+    reason,
+    backendUrl: HOST_URL
   });
   backendCheckTimer = setTimeout(() => {
     backendCheckTimer = null;
@@ -1346,7 +1349,8 @@ async function checkBackendReachability() {
       logDiagnostic("backend_connection_failed", {
         attempt,
         reason: retryReason,
-        httpStatus: response.status
+        httpStatus: response.status,
+        backendUrl: HOST_URL
       });
     } else {
       const body = await response.json();
@@ -1355,7 +1359,8 @@ async function checkBackendReachability() {
         backendRetryIndex = 0;
         logDiagnostic("backend_connection_succeeded", {
           attempt,
-          httpStatus: response.status
+          httpStatus: response.status,
+          backendUrl: HOST_URL
         });
       } else {
         retryDelay = nextBackendRetryDelay();
@@ -1363,7 +1368,8 @@ async function checkBackendReachability() {
         logDiagnostic("backend_connection_failed", {
           attempt,
           reason: retryReason,
-          httpStatus: response.status
+          httpStatus: response.status,
+          backendUrl: HOST_URL
         });
       }
     }
@@ -1373,6 +1379,8 @@ async function checkBackendReachability() {
     logDiagnostic("backend_connection_failed", {
       attempt,
       reason: retryReason,
+      backendUrl: HOST_URL,
+      errorCode: error.code || null,
       message: String(error.message || "unknown error").slice(0, 200)
     });
   } finally {

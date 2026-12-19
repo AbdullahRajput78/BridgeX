@@ -18,6 +18,7 @@ const HOST_AGENT_REQUIRED_CAPABILITIES = [
 ];
 const HOST_AGENT_MINIMUM_VERSION = "1.1.0";
 const HOST_AGENT_POLL_INTERVAL_MS = 2500;
+const HOST_SESSION_START_TIMEOUT_MS = 90000;
 const GUEST_PERMISSION_MODES = [
   { value: "view-only", label: "View Only" },
   { value: "full-control", label: "Full Control" },
@@ -91,6 +92,8 @@ let hostAgentInstallConfirmed = false;
 let hostAgentPreviouslyConnected = false;
 let hostSessionRequested = false;
 let hostSessionStarting = false;
+let hostSessionStartTimedOut = false;
+let hostSessionStartTimer = null;
 let hostAgentLaunchRequested = false;
 let hostAgentLaunchTimer = null;
 let hostOnboardingVisible = false;
@@ -2002,6 +2005,11 @@ async function startSession({ requireAgent = false } = {}) {
     }
 
     saveSession({ code: data.code, status: "waiting", expiresAt: data.expiresAt, role: "host" });
+    if (hostSessionStartTimer) {
+      window.clearTimeout(hostSessionStartTimer);
+      hostSessionStartTimer = null;
+    }
+    hostSessionStartTimedOut = false;
     hostOnboardingVisible = false;
     hostSessionRequested = false;
     hostSessionStarting = false;
@@ -2019,7 +2027,14 @@ async function startSession({ requireAgent = false } = {}) {
     }
     hostSessionStarting = false;
     hostSessionRequested = false;
+    if (hostSessionStartTimer) {
+      window.clearTimeout(hostSessionStartTimer);
+      hostSessionStartTimer = null;
+    }
     setFormError("create", `Could not create an access code: ${error.message}`);
+    if (hostSessionStartTimedOut) {
+      render();
+    }
   } finally {
     if (button && button.isConnected) {
       button.disabled = false;
@@ -2061,6 +2076,7 @@ function beginHostSessionFromLanding() {
     return;
   }
   hostSessionRequested = true;
+  hostSessionStartTimedOut = false;
   hostOnboardingVisible = true;
   hostAgentInstallConfirmed = false;
   hostAgentStatus = { state: "checking" };
@@ -2133,6 +2149,9 @@ function renderHostAgentInline() {
           ? `<span class="agent-waiting-message">Starting session…</span>`
           : retryActions}
       </div>
+      ${hostSessionStartTimedOut
+        ? `<p class="form-error" role="alert">Starting session is taking longer than 90 seconds. Check your connection before trying again.</p>`
+        : ""}
       ${hostAgentStatus.state !== "connected" ? `
         <ol class="agent-install-steps">
           <li>Download BridgeX Host Agent and complete the Windows setup.</li>
@@ -3174,6 +3193,17 @@ async function refreshHostAgentStatus() {
   if (hostSessionRequested && hostAgentStatus.state === "connected" &&
       !hostSessionStarting) {
     hostSessionStarting = true;
+    hostSessionStartTimedOut = false;
+    if (hostSessionStartTimer) {
+      window.clearTimeout(hostSessionStartTimer);
+    }
+    hostSessionStartTimer = window.setTimeout(() => {
+      hostSessionStartTimer = null;
+      if (hostSessionStarting) {
+        hostSessionStartTimedOut = true;
+        render();
+      }
+    }, HOST_SESSION_START_TIMEOUT_MS);
     await startSession({ requireAgent: !window.bridgeXHost });
   }
 }

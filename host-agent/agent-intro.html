@@ -22,8 +22,13 @@
   <main>
     <h1>BridgeX Host Agent</h1>
     <p>The Agent runs in the background to provide screen sharing and host-approved remote control.</p>
+    <p id="backend-url"></p>
     <p>Create sessions, approve guests, and manage permissions on the BridgeX website.</p>
     <p>Close this window to keep the Agent in the system tray. Choose <strong>Quit BridgeX Host Agent</strong> in the tray to exit.</p>
   </main>
+  <script>
+    const backendUrl = new URLSearchParams(location.search).get("backendUrl");
+    document.querySelector("#backend-url").textContent = `Backend: ${backendUrl || "Unavailable"}`;
+  </script>
 </body>
 </html>
