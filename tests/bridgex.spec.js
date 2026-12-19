@@ -1712,7 +1712,42 @@ test("host onboarding shows an error when starting a session takes over 90 secon
     .toContainText("Starting session…");
   await hostPage.clock.fastForward(90000);
   await expect(hostPage.locator(".agent-inline-card"))
-    .toContainText("Starting session is taking longer than 90 seconds");
+    .toContainText("Session creation timed out after 90 seconds");
+});
+
+test("host onboarding shows the session service error and allows retry", async () => {
+  await hostPage.evaluate(() => delete window.bridgeXHost);
+  await hostPage.route("http://127.0.0.1:43187/health", route => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      agent: "BridgeX Host Agent",
+      applicationId: "com.bridgex.hostagent",
+      apiVersion: 2,
+      version: "1.2.2",
+      status: "running",
+      backendStatus: "connected",
+      capabilities: [
+        "screen-capture",
+        "remote-input",
+        "multi-display",
+        "session-handoff"
+      ]
+    })
+  }));
+  await hostPage.route("**/api/sessions", route => route.fulfill({
+    status: 503,
+    contentType: "application/json",
+    body: JSON.stringify({ error: "Session service is temporarily unavailable." })
+  }));
+
+  await hostPage.getByRole("button", { name: "Create Session" }).click();
+  const inlineCard = hostPage.locator(".agent-inline-card");
+  await expect(inlineCard.getByRole("alert"))
+    .toContainText("Session service is temporarily unavailable.");
+  await expect(inlineCard.getByRole("button", { name: "Retry session creation" }))
+    .toBeVisible();
+  await expect(inlineCard.locator(".agent-waiting-message")).toHaveCount(0);
 });
 
 test("host onboarding rejects unrelated services and incompatible BridgeX agents", async () => {

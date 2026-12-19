@@ -94,6 +94,7 @@ let hostSessionRequested = false;
 let hostSessionStarting = false;
 let hostSessionStartTimedOut = false;
 let hostSessionStartTimer = null;
+let hostSessionStartError = "";
 let hostAgentLaunchRequested = false;
 let hostAgentLaunchTimer = null;
 let hostOnboardingVisible = false;
@@ -1932,6 +1933,21 @@ async function startSession({ requireAgent = false } = {}) {
   if (button) {
     button.disabled = true;
   }
+  const abortController = new AbortController();
+  hostSessionStarting = true;
+  hostSessionStartTimedOut = false;
+  hostSessionStartError = "";
+  if (hostSessionStartTimer) {
+    window.clearTimeout(hostSessionStartTimer);
+  }
+  hostSessionStartTimer = window.setTimeout(() => {
+    hostSessionStartTimer = null;
+    hostSessionStartTimedOut = true;
+    hostSessionStartError =
+      "Session creation timed out after 90 seconds. Check your connection, then retry.";
+    abortController.abort();
+    render();
+  }, HOST_SESSION_START_TIMEOUT_MS);
   setFormError("create", "");
   hostAgentExternalAttached = false;
   hostAgentExternalSession = false;
@@ -1941,10 +1957,14 @@ async function startSession({ requireAgent = false } = {}) {
   try {
     const response = await fetch(backendUrl("/api/sessions"), {
       method: "POST",
-      credentials: "include"
+      credentials: "include",
+      signal: abortController.signal
     });
     if (!response.ok) {
-      throw new Error("The session service could not create a session.");
+      const errorBody = await response.json().catch(() => null);
+      throw new Error(errorBody && typeof errorBody.error === "string"
+        ? errorBody.error
+        : `The session service could not create a session (HTTP ${response.status}).`);
     }
 
     const data = await response.json();
@@ -1956,10 +1976,17 @@ async function startSession({ requireAgent = false } = {}) {
     if (requireAgent && !window.bridgeXHost) {
       const tokenResponse = await fetch(
         backendUrl(`/api/sessions/${encodeURIComponent(data.code)}/agent-token`),
-        { method: "POST", credentials: "include" }
+        {
+          method: "POST",
+          credentials: "include",
+          signal: abortController.signal
+        }
       );
       if (!tokenResponse.ok) {
-        throw new Error("BridgeX could not authorize the Host Agent for this session.");
+        const errorBody = await tokenResponse.json().catch(() => null);
+        throw new Error(errorBody && typeof errorBody.error === "string"
+          ? errorBody.error
+          : `BridgeX could not authorize the Host Agent for this session (HTTP ${tokenResponse.status}).`);
       }
       const agentCredential = await tokenResponse.json();
       if (typeof agentCredential.token !== "string" ||
@@ -1999,7 +2026,7 @@ async function startSession({ requireAgent = false } = {}) {
         url: HOST_AGENT_ATTACH_URL,
         httpStatus: attachResponse.status
       });
-      await waitForAgentSession(data.code);
+      await waitForAgentSession(data.code, abortController.signal);
       hostAgentExternalAttached = true;
       hostAgentExternalSession = true;
     }
@@ -2010,6 +2037,7 @@ async function startSession({ requireAgent = false } = {}) {
       hostSessionStartTimer = null;
     }
     hostSessionStartTimedOut = false;
+    hostSessionStartError = "";
     hostOnboardingVisible = false;
     hostSessionRequested = false;
     hostSessionStarting = false;
@@ -2019,7 +2047,8 @@ async function startSession({ requireAgent = false } = {}) {
       try {
         await fetch(backendUrl(`/api/sessions/${encodeURIComponent(createdCode)}/end`), {
           method: "POST",
-          credentials: "include"
+          credentials: "include",
+          signal: AbortSignal.timeout(5000)
         });
       } catch (cleanupError) {
         console.error("[session] Could not clean up a failed Agent session:", cleanupError);
@@ -2031,10 +2060,11 @@ async function startSession({ requireAgent = false } = {}) {
       window.clearTimeout(hostSessionStartTimer);
       hostSessionStartTimer = null;
     }
-    setFormError("create", `Could not create an access code: ${error.message}`);
-    if (hostSessionStartTimedOut) {
-      render();
-    }
+    hostSessionStartError = hostSessionStartTimedOut
+      ? "Session creation timed out after 90 seconds. Check your connection, then retry."
+      : `Could not create a session: ${error.message}`;
+    setFormError("create", hostSessionStartError);
+    render();
   } finally {
     if (button && button.isConnected) {
       button.disabled = false;
@@ -2042,13 +2072,13 @@ async function startSession({ requireAgent = false } = {}) {
   }
 }
 
-async function waitForAgentSession(code) {
+async function waitForAgentSession(code, signal) {
   const deadline = Date.now() + 110000;
-  while (Date.now() < deadline) {
+  while (!signal.aborted && Date.now() < deadline) {
     try {
       const response = await fetch(HOST_AGENT_STATUS_URL, {
         cache: "no-store",
-        signal: AbortSignal.timeout(1200)
+        signal
       });
       if (response.ok) {
         const status = await response.json();
@@ -2058,6 +2088,9 @@ async function waitForAgentSession(code) {
         }
       }
     } catch (error) {
+      if (signal.aborted) {
+        throw error;
+      }
       if (error.name !== "AbortError" && error.name !== "TimeoutError") {
         console.warn("[Agent bridge] Waiting for local Agent:", error.message);
       }
@@ -2072,11 +2105,13 @@ function beginHostSessionFromLanding() {
     return;
   }
   if (window.bridgeXHost) {
+    hostSessionStartError = "";
     startSession();
     return;
   }
   hostSessionRequested = true;
   hostSessionStartTimedOut = false;
+  hostSessionStartError = "";
   hostOnboardingVisible = true;
   hostAgentInstallConfirmed = false;
   hostAgentStatus = { state: "checking" };
@@ -2095,8 +2130,16 @@ function renderHostAgentInline() {
   let copy = "BridgeX is checking the local Agent and backend connection. This page will stay open.";
 
   if (hostAgentStatus.state === "connected") {
-    title = "Ready to Create Session";
-    copy = `BridgeX Host Agent ${hostAgentStatus.version} is running and the backend is reachable. Creating your session...`;
+    title = hostSessionStartError
+      ? "Session Could Not Be Created"
+      : hostSessionStarting || hostSessionRequested
+        ? "Starting Your Session"
+        : "Ready to Create Session";
+    copy = hostSessionStartError
+      ? `BridgeX Host Agent ${hostAgentStatus.version} is connected, but session creation did not complete.`
+      : hostSessionStarting || hostSessionRequested
+        ? `BridgeX Host Agent ${hostAgentStatus.version} is running and the backend is reachable. Creating your session...`
+        : `BridgeX Host Agent ${hostAgentStatus.version} is running and the backend is reachable.`;
   } else if (hostAgentStatus.state === "outdated") {
     title = "Agent Update Required";
     copy = `Agent ${hostAgentStatus.version} is older than the supported version. Install the current release to continue.`;
@@ -2145,12 +2188,17 @@ function renderHostAgentInline() {
       <h3>${escapeHtml(title)}</h3>
       <p class="panel-copy">${escapeHtml(copy)}</p>
       <div class="agent-actions">
-        ${hostAgentStatus.state === "connected"
+        ${hostAgentStatus.state === "connected" &&
+          (hostSessionStarting || hostSessionRequested && !hostSessionStartError)
           ? `<span class="agent-waiting-message">Starting session…</span>`
-          : retryActions}
+          : hostAgentStatus.state === "connected" && hostSessionStartError && !hostSessionStarting
+            ? `<button class="button button-primary" type="button" data-action="create-host-session">Retry session creation</button>`
+          : hostAgentStatus.state === "connected"
+            ? `<button class="button button-primary" type="button" data-action="create-host-session">Create Session</button>`
+            : retryActions}
       </div>
-      ${hostSessionStartTimedOut
-        ? `<p class="form-error" role="alert">Starting session is taking longer than 90 seconds. Check your connection before trying again.</p>`
+      ${hostSessionStartError
+        ? `<p class="form-error" role="alert">${escapeHtml(hostSessionStartError)}</p>`
         : ""}
       ${hostAgentStatus.state !== "connected" ? `
         <ol class="agent-install-steps">
@@ -3193,17 +3241,6 @@ async function refreshHostAgentStatus() {
   if (hostSessionRequested && hostAgentStatus.state === "connected" &&
       !hostSessionStarting) {
     hostSessionStarting = true;
-    hostSessionStartTimedOut = false;
-    if (hostSessionStartTimer) {
-      window.clearTimeout(hostSessionStartTimer);
-    }
-    hostSessionStartTimer = window.setTimeout(() => {
-      hostSessionStartTimer = null;
-      if (hostSessionStarting) {
-        hostSessionStartTimedOut = true;
-        render();
-      }
-    }, HOST_SESSION_START_TIMEOUT_MS);
     await startSession({ requireAgent: !window.bridgeXHost });
   }
 }
