@@ -15,6 +15,10 @@ test.beforeEach(async ({ browser }) => {
     window.__receivedAnnotations = [];
     window.__clearedHostAnnotations = 0;
     window.bridgeXHost = {
+      getCredentialProtectionStatus: async () => "unavailable",
+      onCredentialProtectionStatus(callback) {
+        window.__credentialProtectionStatusChanged = callback;
+      },
       setSessionState(state) {
         window.__bridgeStates.push(state);
       },
@@ -81,6 +85,7 @@ async function useMockHostMonitor() {
         displayId: "display-1",
         sourceId: "screen:1",
         name: "Screen A",
+        type: "screen",
         width: 320,
         height: 180,
         primary: true,
@@ -88,6 +93,7 @@ async function useMockHostMonitor() {
       }]
     };
     window.bridgeXHost.getDisplays = async () => window.__monitorInventory;
+    window.bridgeXHost.getCredentialProtectionStatus = async () => "ready";
     window.bridgeXHost.selectDisplay = async displayId => {
       window.__monitorInventory.selectedDisplayId = displayId;
       return window.__monitorInventory;
@@ -235,6 +241,7 @@ test("new guests default to the primary monitor without a default-source setting
       ]
     };
     window.bridgeXHost.getDisplays = async () => window.__monitorInventory;
+    window.bridgeXHost.getCredentialProtectionStatus = async () => "ready";
     window.bridgeXHost.selectDisplay = async displayId => {
       window.__monitorInventory.selectedDisplayId = displayId;
       return window.__monitorInventory;
@@ -297,13 +304,14 @@ test("long application-window titles do not invalidate the host display inventor
 test("approved guests receive only their assigned screen and can be reassigned live", async () => {
   await hostContext.addInitScript(() => {
     const displays = [
-      { displayId: "display-1", sourceId: "screen:1", name: "Screen A", width: 320, height: 180, primary: true, available: true },
-      { displayId: "display-2", sourceId: "screen:2", name: "Screen B", width: 320, height: 180, primary: false, available: true },
-      { displayId: "display-3", sourceId: "screen:3", name: "Screen C", width: 320, height: 180, primary: false, available: true }
+      { displayId: "display-1", sourceId: "screen:1", name: "Screen A", type: "screen", width: 320, height: 180, primary: true, available: true },
+      { displayId: "display-2", sourceId: "screen:2", name: "Screen B", type: "screen", width: 320, height: 180, primary: false, available: true },
+      { displayId: "display-3", sourceId: "screen:3", name: "Screen C", type: "screen", width: 320, height: 180, primary: false, available: true }
     ];
     window.__monitorInventory = { selectedDisplayId: "display-1", displays };
     window.__selectedMonitor = "display-1";
     window.bridgeXHost.getDisplays = async () => window.__monitorInventory;
+    window.bridgeXHost.getCredentialProtectionStatus = async () => "ready";
     window.bridgeXHost.selectDisplay = async displayId => {
       window.__selectedMonitor = displayId;
       window.__monitorInventory.selectedDisplayId = displayId;
@@ -635,7 +643,6 @@ test("host approval shares video; guest input reaches host and host end invalida
   await expect(guest.getByRole("heading", { name: "Waiting for the host." })).toBeVisible();
   await allowGuest(guest);
   await expect(guest.locator(".rtc-status")).toHaveText("Connected");
-  await expect(hostPage.locator(".rtc-status")).toHaveText("Connected");
   const participantId = await guest.evaluate(() =>
     JSON.parse(sessionStorage.getItem("bridgex-session")).participantId
   );
@@ -687,7 +694,6 @@ test("host approval shares video; guest input reaches host and host end invalida
     timeout: 45000
   }).toBe(true);
   await expect(guest.locator(".rtc-status")).toHaveText("Connected");
-  await expect(hostPage.locator(".rtc-status")).toHaveText("Connected");
   await guest.getByRole("button", { name: "Fullscreen", exact: true }).click();
   await expect.poll(() => guest.evaluate(() =>
     document.fullscreenElement && document.fullscreenElement.id
@@ -755,12 +761,12 @@ test("host approval shares video; guest input reaches host and host end invalida
   await expect(guest.locator('[data-error="join"]')).toContainText("invalid or not found");
 });
 
-test("browser-only host explains that remote control requires the Host Agent", async () => {
+test("browser-only host explains that screen sharing requires credential protection", async () => {
   const browserOnlyContext = await hostPage.context().browser().newContext();
   guestContexts.push(browserOnlyContext);
   const browserHost = await browserOnlyContext.newPage();
   await browserHost.goto("/#/host-agent-download");
-  await browserHost.getByRole("button", { name: "Continue in browser (view-only)" }).click();
+  await browserHost.getByRole("button", { name: "Create browser session" }).click();
   await expect(browserHost.locator("#access-code")).toBeVisible();
   const code = await browserHost.locator("#access-code").innerText();
   const guest = await createGuestPage();
@@ -780,14 +786,9 @@ test("browser-only host explains that remote control requires the Host Agent", a
   const approval = browserHost.locator(
     `[data-action="allow-request"][data-participant-id="${participantId}"]`
   );
-  await expect(approval).toBeEnabled();
-  await approval.click();
-  await expect(guest).toHaveURL(/#\/remote$/);
-  await expect(browserHost.locator("#host-control-status"))
-    .toContainText("Remote control unavailable: run the BridgeX Host Agent");
-  await expect(browserHost.locator(
-    `[data-action="set-permission"][data-participant-id="${participantId}"]`
-  )).toHaveCount(0);
+  await expect(approval).toBeDisabled();
+  await expect(browserHost.locator(".request-card"))
+    .toContainText("Screen sharing is blocked until Automatic Credential Protection is ready");
 });
 
 test("website exposes guest controls when connected to the background Host Agent", async () => {

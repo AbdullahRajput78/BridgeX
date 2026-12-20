@@ -2993,9 +2993,9 @@ function renderHostAgentPage() {
         </ul>
       </section>
       <section class="agent-browser-fallback">
-        <h2>Just viewing a screen?</h2>
-        <p>Browser-only hosting keeps the existing view-only workflow available, but it cannot apply native mouse or keyboard control.</p>
-        <button class="button button-quiet" type="button" data-action="create-session">Continue in browser (view-only)</button>
+        <h2>Continue without the Host Agent</h2>
+        <p>You can create a session in browser-only mode, but screen sharing stays unavailable until the Host Agent connects and Automatic Credential Protection is ready.</p>
+        <button class="button button-quiet" type="button" data-action="create-session">Create browser session</button>
       </section>
     </section>`;
 }
@@ -3036,7 +3036,7 @@ function informationPage(page) {
         },
         {
           title: "Screen sharing and control",
-          copy: "The host selects an available screen and permission for each guest. Browser-only hosting supports screen viewing; remote mouse and keyboard input require the Windows Electron Host Agent."
+          copy: "The host selects an available screen and permission for each guest. Screen sharing requires ready Automatic Credential Protection from the Windows Host Agent; mouse and keyboard input also require that Agent."
         },
         {
           title: "If a connection does not start",
@@ -3106,6 +3106,7 @@ function createPage(session) {
 
   const participants = Array.isArray(session.participants) ? session.participants : [];
   const pendingParticipants = participants.filter(participant => participant.status === "pending");
+  const credentialProtectionReady = credentialProtectionStatus === "ready";
   const isConnected = session.status === "approved";
   const timerDuration = isConnected && Number.isFinite(session.startedAt) &&
       session.expiresAt > session.startedAt
@@ -3128,10 +3129,13 @@ function createPage(session) {
         ${pendingScreenSelection(participant)}
         ${pendingPermissionSelection(participant)}
         ${!hasAvailableDisplay ? `<p class="form-error" role="status">No available screen was reported by the host.</p>` : ""}
-        ${!hasHostInputBridge() ? `<p class="form-error" role="status">Remote mouse and keyboard control requires the BridgeX Host Agent. Browser-only hosting supports screen viewing, not remote input.</p>` : ""}
+        ${!credentialProtectionReady ? `<p class="form-error" role="alert">${credentialProtectionStatus === "starting"
+          ? "Waiting for Automatic Credential Protection to connect. Allow will be available when it is ready."
+          : "Screen sharing is blocked until Automatic Credential Protection is ready. Start or reconnect the BridgeX Host Agent, then retry."}</p>` : ""}
+        ${!hasHostInputBridge() ? `<p class="form-error" role="status">Remote mouse and keyboard control also requires the BridgeX Host Agent.</p>` : ""}
         ${screenSharingAvailable ? "" : `<p class="form-error" role="alert">Screen sharing is unavailable until you restart the backend server. Stop the current server in its terminal, then run <code>npm --prefix backend start</code> from the project folder.</p>`}
         <div class="request-actions">
-          <button class="button button-primary button-small" type="button" data-action="allow-request" data-participant-id="${escapeHtml(participant.participantId)}" ${screenSharingAvailable && !participant.requiresName && getHostDisplayInventory()?.displays.some(display => display.displayId === (pendingDisplaySelections.get(participant.participantId) || defaultDisplayId) && display.available) ? "" : "disabled"}>Allow</button>
+          <button class="button button-primary button-small" type="button" data-action="allow-request" data-participant-id="${escapeHtml(participant.participantId)}" ${screenSharingAvailable && credentialProtectionReady && !participant.requiresName && getHostDisplayInventory()?.displays.some(display => display.displayId === (pendingDisplaySelections.get(participant.participantId) || defaultDisplayId) && display.available) ? "" : "disabled"}>Allow</button>
           <button class="button button-danger button-small" type="button" data-action="deny-request" data-participant-id="${escapeHtml(participant.participantId)}">Decline</button>
         </div>
       </div>`
@@ -5594,6 +5598,10 @@ app.addEventListener("click", async event => {
         participant.status === "pending")) {
     const participantId = button.dataset.participantId;
     if (action === "allow-request") {
+      if (credentialProtectionStatus !== "ready") {
+        setFormError("session", "Screen sharing is blocked until Automatic Credential Protection is ready. Start or reconnect the BridgeX Host Agent, then retry.");
+        return;
+      }
       button.disabled = true;
       const screenSelect = document.querySelector(
         `[data-action="select-request-monitor"][data-participant-id="${participantId}"]`
