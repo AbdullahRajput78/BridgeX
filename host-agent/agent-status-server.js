@@ -9,6 +9,20 @@ function isLoopbackHost(value) {
   }
 }
 
+function safeOrigin(origin) {
+  if (typeof origin !== "string") {
+    return "none";
+  }
+  if (origin === "null") {
+    return "null";
+  }
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return "invalid";
+  }
+}
+
 function createAgentStatusServer({
   version,
   applicationId = "com.bridgex.hostagent",
@@ -38,6 +52,12 @@ function createAgentStatusServer({
     };
 
     if (!isLoopbackHost(request.headers.host) || !origins.has(origin)) {
+      console.warn("[Host Agent status] Rejected local request.", {
+        reason: !origins.has(origin) ? "origin_rejected" : "host_rejected",
+        method: request.method,
+        path: request.url.split("?")[0],
+        origin: safeOrigin(origin)
+      });
       response.writeHead(403, headers);
       response.end(JSON.stringify({ error: "forbidden" }));
       return;
@@ -160,11 +180,22 @@ function createAgentStatusServer({
       } catch (error) {
         onAttachError(error);
         const sessionBusy = error && error.code === "agent_session_busy";
-        const statusCode = sessionBusy ? 409 : 503;
-        const errorCode = sessionBusy ? "agent_session_busy" : "agent_unavailable";
-        console.error("[Host Agent status] Could not queue session attachment.", { errorCode });
+        const errorCode = sessionBusy ? "agent_session_busy"
+          : typeof error.code === "string" && /^[a-z0-9_-]{1,48}$/i.test(error.code)
+            ? error.code : "agent_unavailable";
+        const statusCode = sessionBusy ? 409
+          : Number.isInteger(error.statusCode) && error.statusCode >= 400 &&
+            error.statusCode <= 599 ? error.statusCode : 503;
+        const message = typeof error.message === "string"
+          ? error.message.replace(/[\r\n\t]/g, " ").slice(0, 180)
+          : "The Host Agent could not queue the session.";
+        console.error("[Host Agent status] Could not queue session attachment.", {
+          reason: errorCode,
+          httpStatus: statusCode,
+          errorName: typeof error.name === "string" ? error.name.slice(0, 48) : "Error"
+        });
         response.writeHead(statusCode, headers);
-        response.end(JSON.stringify({ error: errorCode }));
+        response.end(JSON.stringify({ error: errorCode, message }));
         return;
       }
       response.writeHead(202, headers);

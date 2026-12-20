@@ -18,12 +18,28 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
       return;
     }
     const report = { event };
-    for (const key of ["code", "message", "description", "context", "transport"]) {
+    for (const key of [
+      "code", "message", "description", "context", "transport", "stage",
+      "url", "errorName", "errorMessage", "errorCause"
+    ]) {
       if (typeof details[key] === "string") {
         report[key] = details[key].replace(/[\r\n\t]/g, " ").slice(0, 180);
       }
     }
+    for (const key of ["httpStatus", "durationMs"]) {
+      if (Number.isInteger(details[key]) && details[key] >= 0) {
+        report[key] = details[key];
+      }
+    }
     ipcRenderer.send("bridgex:agent-diagnostic", report);
+  },
+  onCreateAgentSession(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = () => callback();
+    ipcRenderer.on("bridgex:create-fallback-session", listener);
+    return () => ipcRenderer.removeListener("bridgex:create-fallback-session", listener);
   },
   sendInput(input) {
     return ipcRenderer.invoke("bridgex:input", input);
@@ -91,10 +107,19 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
     }
     const listener = (_event, session) => {
       if (session && typeof session.code === "string" &&
-          typeof session.token === "string") {
+          /^[A-Z0-9]{6}$/.test(session.code) &&
+          typeof session.token === "string" &&
+          /^[a-f0-9]{64}$/i.test(session.token)) {
         callback({
           code: session.code,
           token: session.token,
+          sessionInfo: session.sessionInfo &&
+            ["valid", "approved"].includes(session.sessionInfo.status) &&
+            Number.isFinite(session.sessionInfo.expiresAt)
+            ? {
+              status: session.sessionInfo.status,
+              expiresAt: session.sessionInfo.expiresAt
+            } : null,
           agentVersion: typeof session.agentVersion === "string" &&
             /^\d+\.\d+\.\d+$/.test(session.agentVersion)
             ? session.agentVersion : null

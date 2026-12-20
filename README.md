@@ -4,7 +4,7 @@ BridgeX is a host-approved remote support prototype. A host creates a temporary 
 
 The website includes Agent onboarding and release download pages. The local Agent service reports status/version, display inventory, and accepts an authenticated session handoff. It does not expose remote-control commands.
 
-> **Project status:** The installed Agent and original release bundle were 1.0.0/API v1; the source now provides Host Agent 1.2.0/API v2. The current installer at `host-agent/release/BridgeX-Host-Agent-Setup-x64.exe` is a local-development build configured for `http://localhost:3000`. Do not distribute it to production; use the production build target with deployed HTTPS origins. Interactive installer/uninstaller validation is still required.
+> **Project status:** The source and backend currently require Host Agent 1.2.4/API v2. Release tags must use `host-agent-v1.2.4`, and the matching production installer must be rebuilt before distribution. Interactive installer/uninstaller validation is still required.
 
 ## Contents
 
@@ -354,8 +354,8 @@ On disconnect, the host disconnect ends the active session. A guest disconnect m
 The workflow `.github/workflows/host-agent-release.yml` builds the Windows x64 NSIS installer and creates a GitHub Release when a tag matching `host-agent-v*` is pushed:
 
 ```powershell
-git tag host-agent-v1.2.0
-git push origin host-agent-v1.2.0
+git tag host-agent-v1.2.4
+git push origin host-agent-v1.2.4
 ```
 
 Before tagging, configure GitHub Actions repository variables `BRIDGEX_BACKEND_URL` and `BRIDGEX_WEB_ORIGINS` with the public HTTPS Render backend and Netlify site origins. The workflow embeds these values in the installer, uses `GITHUB_TOKEN` with `contents: write`, and publishes `BridgeX-Host-Agent-Setup-x64.exe`. This workspace currently has no Git repository or configured GitHub remote, so the workflow cannot publish from here.

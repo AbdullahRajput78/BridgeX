@@ -3,7 +3,7 @@ const { createAgentStatusServer } = require("../host-agent/agent-status-server")
 
 test("Host Agent status separates Socket.IO connectivity from HTTP health", async () => {
   const server = createAgentStatusServer({
-    version: "1.2.3",
+    version: "1.2.4",
     allowedOrigins: ["https://bridge.example.test"],
     getAgentStatus: () => ({
       backendStatus: "disconnected",
@@ -38,6 +38,49 @@ test("Host Agent status separates Socket.IO connectivity from HTTP health", asyn
   }
 });
 
+test("Host Agent attach returns a specific backend status when session lookup fails", async () => {
+  const server = createAgentStatusServer({
+    version: "1.2.4",
+    allowedOrigins: ["https://bridge.example.test"],
+    attachSession: async () => {
+      const error = new Error("Session lookup failed with HTTP 502.");
+      error.code = "backend_error";
+      error.statusCode = 502;
+      throw error;
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/attach`,
+      {
+        method: "POST",
+        headers: {
+          Origin: "https://bridge.example.test",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          code: "ABC234",
+          token: "a".repeat(64)
+        })
+      }
+    );
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      error: "backend_error",
+      message: "Session lookup failed with HTTP 502."
+    });
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+    });
+  }
+});
+
 test("Host Agent status endpoint is loopback-only and checks the requesting origin", async () => {
   const server = createAgentStatusServer({
     version: "1.1.0",
@@ -55,6 +98,7 @@ test("Host Agent status endpoint is loopback-only and checks the requesting orig
       expect(session).toEqual({ code: "ABC234", token: "a".repeat(64) });
     }
   });
+
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -121,6 +165,10 @@ test("Host Agent status endpoint is loopback-only and checks the requesting orig
       headers: { Origin: "https://api.aabdullah.site" }
     });
     expect(backendOriginRejected.status).toBe(403);
+    for (const origin of ["null", "file://", "app://bridgex"]) {
+      const rejectedOrigin = await fetch(endpoint, { headers: { Origin: origin } });
+      expect(rejectedOrigin.status).toBe(403);
+    }
 
     const preflight = await fetch(endpoint, {
       method: "OPTIONS",
@@ -130,6 +178,7 @@ test("Host Agent status endpoint is loopback-only and checks the requesting orig
         "Access-Control-Request-Private-Network": "true"
       }
     });
+
     expect(preflight.status).toBe(204);
     expect(preflight.headers.get("access-control-allow-private-network")).toBe("true");
 

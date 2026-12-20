@@ -18,6 +18,14 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: host-agent/package-lock.json
+      - name: Verify release tag matches Agent package version
+        shell: pwsh
+        run: |
+          $package = Get-Content host-agent/package.json -Raw | ConvertFrom-Json
+          $expectedTag = "host-agent-v$($package.version)"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Release tag '$env:GITHUB_REF_NAME' does not match package version '$($package.version)'. Expected '$expectedTag'."
+          }
       - name: Install Host Agent dependencies
         run: npm.cmd ci --prefix host-agent
       - name: Build Windows installer

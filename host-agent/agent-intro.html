@@ -18,6 +18,16 @@
     p { margin: 12px 0; color: #4b5563; }
     .diagnostic { overflow-wrap: anywhere; font-size: 13px; }
     #agent-error { color: #b42318; }
+    .button {
+      border: 0;
+      border-radius: 6px;
+      padding: 10px 16px;
+      color: #fff;
+      background: #1769aa;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -28,11 +38,21 @@
     <p class="diagnostic" id="agent-status"></p>
     <p class="diagnostic" id="agent-error" role="alert" hidden></p>
     <p class="diagnostic" id="agent-log"></p>
-    <p>Create sessions, approve guests, and manage permissions on the BridgeX website.</p>
+    <button class="button" id="create-session" type="button">Create Session</button>
+    <p id="create-session-status" role="status" aria-live="polite">
+      This fallback creates a session from the Agent window if website detection fails.
+    </p>
+    <p>Share the code shown in the Agent window with your guest. Approve every guest before connection.</p>
     <p>Close this window to keep the Agent in the system tray. Choose <strong>Quit BridgeX Host Agent</strong> in the tray to exit.</p>
   </main>
   <script>
     const query = new URLSearchParams(location.search);
+    const createSessionButton = document.querySelector("#create-session");
+    createSessionButton.addEventListener("click", () => {
+      document.querySelector("#create-session-status").textContent =
+        "Opening the Agent window and creating a session…";
+      window.bridgeXAgent.createSession();
+    });
     document.querySelector("#backend-url").textContent =
       `Backend: ${query.get("backendUrl") || "Unavailable"}`;
     document.querySelector("#agent-log").textContent =

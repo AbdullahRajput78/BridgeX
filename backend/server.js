@@ -12,6 +12,7 @@ dotenv.config({ path: path.resolve(__dirname, "..", ".env") });
 
 const PORT = process.env.PORT || 3000;
 const COOKIE_SAMESITE = (process.env.COOKIE_SAMESITE || "lax").toLowerCase();
+const PUBLIC_BACKEND_URL = (process.env.PUBLIC_BACKEND_URL || "").trim();
 const HOST_COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
@@ -31,9 +32,20 @@ const FRONTEND_ORIGINS = new Set(
     .filter(Boolean)
     .map(origin => new URL(origin).origin)
 );
+const SOCKET_CORS_ORIGINS = new Set(FRONTEND_ORIGINS);
+if (PUBLIC_BACKEND_URL) {
+  SOCKET_CORS_ORIGINS.add(new URL(PUBLIC_BACKEND_URL).origin);
+}
+if (process.env.NODE_ENV !== "production") {
+  SOCKET_CORS_ORIGINS.add(`http://localhost:${PORT}`);
+  SOCKET_CORS_ORIGINS.add(`http://127.0.0.1:${PORT}`);
+}
 function safeOriginForLog(origin) {
   if (typeof origin !== "string") {
     return "none";
+  }
+  if (origin === "null" || origin === "file://") {
+    return origin;
   }
   try {
     return new URL(origin).origin;
@@ -57,16 +69,24 @@ const isAllowedOrigin = (origin, request) => {
   }
   return false;
 };
+function safeRequestPath(request) {
+  try {
+    return new URL(request.originalUrl || request.url, "http://localhost")
+      .pathname.replace(/\/api\/sessions\/[^/]+/g, "/api/sessions/:code");
+  } catch {
+    return "/";
+  }
+}
 const app = express();
 app.set("trust proxy", 1);
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
     origin: (origin, callback) => {
-      const allowed = !origin || FRONTEND_ORIGINS.has(origin);
+      const allowed = !origin || SOCKET_CORS_ORIGINS.has(origin);
       if (!allowed) {
         console.warn("[socket] rejected request", {
-          reason: "origin",
+          reason: "origin_rejected",
           source: "cors",
           origin: safeOriginForLog(origin)
         });
@@ -91,7 +111,7 @@ const io = new Server(server, {
     });
     if (!allowed) {
       console.warn("[socket] rejected connection", {
-        reason: "origin",
+        reason: "origin_rejected",
         origin: safeOriginForLog(origin)
       });
     }
@@ -100,7 +120,7 @@ const io = new Server(server, {
 });
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.APIKEY || "";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
-const HOST_AGENT_MINIMUM_VERSION = "1.2.3";
+const HOST_AGENT_MINIMUM_VERSION = "1.2.4";
 function compareHostAgentVersions(version, minimum) {
   const parse = value => {
     if (typeof value !== "string" || !/^\d+\.\d+\.\d+$/.test(value)) {
@@ -131,7 +151,6 @@ function getHostAgentVersion() {
   }
 }
 const HOST_AGENT_DOWNLOAD_URL = (process.env.HOST_AGENT_DOWNLOAD_URL || "").trim();
-const PUBLIC_BACKEND_URL = (process.env.PUBLIC_BACKEND_URL || "").trim();
 const HOST_AGENT_INSTALLER_PATH = path.resolve(
   __dirname,
   "..",
@@ -221,11 +240,30 @@ function getIceServers() {
 
 app.use(cors((request, callback) => {
   const origin = request.headers.origin;
+  const allowed = isAllowedOrigin(origin, request);
+  request.bridgeCorsRejected = Boolean(origin && !allowed);
   callback(null, {
-    origin: !origin || isAllowedOrigin(origin, request),
+    origin: !origin || allowed,
     credentials: true
   });
 }));
+app.use((request, response, next) => {
+  response.on("finish", () => {
+    if (!request.bridgeCorsRejected &&
+        (response.statusCode < 400 || !request.path.startsWith("/api/"))) {
+      return;
+    }
+    console.warn("[http] rejected request", {
+      reason: response.locals.rejectionReason ||
+        (request.bridgeCorsRejected ? "origin_rejected" : `http_${response.statusCode}`),
+      status: response.statusCode,
+      method: request.method,
+      path: safeRequestPath(request),
+      origin: safeOriginForLog(request.headers.origin)
+    });
+  });
+  next();
+});
 app.use(express.json());
 
 app.get("/runtime-config.js", (_req, res) => {
@@ -418,6 +456,7 @@ function readCookie(header, name) {
 function requireTrustedBrowserOrigin(req, res, next) {
   const origin = req.headers.origin;
   if (typeof origin !== "string" || !isAllowedOrigin(origin, req)) {
+    res.locals.rejectionReason = "origin_rejected";
     return res.status(403).json({ error: "Untrusted request origin." });
   }
   return next();
@@ -986,6 +1025,7 @@ app.post("/api/sessions/:code/agent-token", requireTrustedBrowserOrigin, (req, r
 app.get("/api/sessions/:code", (req, res) => {
   const key = req.ip || req.socket.remoteAddress;
   if (rejectIfRateLimited(key, result => {
+    res.locals.rejectionReason = "rate_limited";
     res.set("Retry-After", String(result.retryAfter));
     res.status(429).json({ status: result.status });
   })) {
@@ -996,20 +1036,25 @@ app.get("/api/sessions/:code", (req, res) => {
   const session = getActiveSession(code);
   if (!session) {
     if (expiredCodes.has(code)) {
+      res.locals.rejectionReason = "session_expired";
       return res.status(410).json({ status: "expired" });
     }
     const result = recordFailedGuess(key, "not_found");
     if (result.status === "rate_limited") {
+      res.locals.rejectionReason = "rate_limited";
       res.set("Retry-After", String(result.retryAfter));
       return res.status(429).json({ status: result.status });
     }
+    res.locals.rejectionReason = "session_not_found";
     return res.status(404).json({ status: "not_found" });
   }
 
   if (!["waiting", "approved"].includes(session.state)) {
+    res.locals.rejectionReason = "session_state_conflict";
     return res.status(409).json({ status: session.state, expiresAt: session.expiresAt });
   }
   if (getConnectedGuests(session).length >= MAX_GUESTS_PER_SESSION) {
+    res.locals.rejectionReason = "session_full";
     return res.status(409).json({ status: "session_full", expiresAt: session.expiresAt });
   }
 
@@ -1140,7 +1185,7 @@ io.on("connection", socket => {
         typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token) ||
         !crypto.timingSafeEqual(session.agentTokenHash, tokenHash(token))) {
       console.warn("[socket] rejected host-agent join", {
-        reason: "other",
+        reason: "not_authorized",
         origin: safeOriginForLog(socket.handshake.headers.origin)
       });
       acknowledge({ ok: false, status: "not_authorized" });
@@ -1152,7 +1197,7 @@ io.on("connection", socket => {
     );
     if (versionComparison === null || versionComparison < 0) {
       console.warn("[socket] rejected host-agent join", {
-        reason: "version",
+        reason: "version_too_old",
         agentVersion: typeof agentVersion === "string" &&
           /^\d+\.\d+\.\d+$/.test(agentVersion) ? agentVersion : "invalid",
         minimumVersion: HOST_AGENT_MINIMUM_VERSION,

@@ -18,6 +18,12 @@ test.beforeEach(async ({ browser }) => {
       setSessionState(state) {
         window.__bridgeStates.push(state);
       },
+      onCreateAgentSession(callback) {
+        window.__createAgentSession = callback;
+      },
+      onAgentAttach(callback) {
+        window.__agentAttachCallback = callback;
+      },
       sendInput(input) {
         window.__receivedControlInput.push(input);
         return Promise.resolve({ ok: true, status: "executed" });
@@ -1656,7 +1662,7 @@ test("host onboarding does not mistake an unavailable status endpoint for an ins
 });
 
 test("host onboarding accepts a compatible running Agent and rejects an old version", async () => {
-  let agentVersion = "1.2.3";
+  let agentVersion = "1.2.4";
   await hostPage.route("http://127.0.0.1:43187/health", route => route.fulfill({
     status: 200,
     contentType: "application/json",
@@ -1678,10 +1684,115 @@ test("host onboarding accepts a compatible running Agent and rejects an old vers
   await hostPage.evaluate(() => { window.location.hash = "#/host-agent"; });
   await expect(hostPage.getByRole("heading", { name: "Ready to Create Session" })).toBeVisible();
 
-  agentVersion = "0.9.0";
+  agentVersion = "1.2.3";
   await hostPage.getByRole("button", { name: "Try again" }).click();
   await expect(hostPage.getByRole("heading", { name: "Update BridgeX Host Agent" })).toBeVisible();
-  await expect(hostPage.locator(".agent-version")).toContainText("0.9.0");
+  await expect(hostPage.locator(".agent-version")).toContainText("1.2.3");
+});
+
+test("Agent fallback creates a backend session without polling the local Agent service", async () => {
+  let localRequests = 0;
+  let agentTokenRequests = 0;
+  await hostPage.route("http://127.0.0.1:43187/**", async route => {
+    localRequests += 1;
+    await route.abort();
+  });
+  hostPage.on("request", request => {
+    if (request.url().includes("/api/sessions/") &&
+        request.url().endsWith("/agent-token")) {
+      agentTokenRequests += 1;
+    }
+  });
+
+  const createResponse = hostPage.waitForResponse(response =>
+    response.url().endsWith("/api/sessions") &&
+    response.request().method() === "POST"
+  );
+  await hostPage.evaluate(() => window.__createAgentSession());
+  const response = await createResponse;
+  expect(response.status()).toBe(201);
+  const { code } = await response.json();
+  await expect(hostPage.locator("#access-code")).toHaveText(code);
+  expect(localRequests).toBe(0);
+  expect(agentTokenRequests).toBe(0);
+});
+
+test("Agent handoff uses the main-verified session details without a renderer lookup", async () => {
+  let sessionLookups = 0;
+  hostPage.on("request", request => {
+    if (request.method() === "GET" &&
+        request.url().includes("/api/sessions/ABC234")) {
+      sessionLookups += 1;
+    }
+  });
+
+  await hostPage.evaluate(async () => {
+    await window.__agentAttachCallback({
+      code: "ABC234",
+      token: "a".repeat(64),
+      agentVersion: "1.2.4",
+      sessionInfo: {
+        status: "valid",
+        expiresAt: Date.now() + 60000
+      }
+    });
+  });
+  expect(await hostPage.evaluate(() =>
+    JSON.parse(sessionStorage.getItem("bridgex-session")).code
+  )).toBe("ABC234");
+  expect(sessionLookups).toBe(0);
+});
+
+test("backend rejects an older Agent and accepts the current minimum version", async () => {
+  const code = await createSession();
+  await hostPage.waitForFunction(() => typeof window.io === "function");
+  const joins = await hostPage.evaluate(async accessCode => {
+    const tokenResponse = await fetch(
+      `/api/sessions/${encodeURIComponent(accessCode)}/agent-token`,
+      { method: "POST", credentials: "include" }
+    );
+    if (!tokenResponse.ok) {
+      throw new Error(`Agent token request failed with HTTP ${tokenResponse.status}.`);
+    }
+    const { token } = await tokenResponse.json();
+    const backendUrl = window.BRIDGEX_CONFIG.backendUrl || window.location.origin;
+    const joinWithVersion = agentVersion => new Promise((resolve, reject) => {
+      const agentSocket = window.io(backendUrl, { withCredentials: true });
+      const timer = window.setTimeout(() => {
+        agentSocket.disconnect();
+        reject(new Error("Agent version check timed out."));
+      }, 5000);
+      agentSocket.on("connect", () => {
+        agentSocket.emit("host:agent-join", {
+          code: accessCode,
+          token,
+          agentVersion
+        }, result => {
+          window.clearTimeout(timer);
+          agentSocket.disconnect();
+          resolve(result);
+        });
+      });
+      agentSocket.on("connect_error", error => {
+        window.clearTimeout(timer);
+        agentSocket.disconnect();
+        reject(new Error(error.message));
+      });
+    });
+    const oldAgent = await joinWithVersion("1.2.3");
+    const currentAgent = await joinWithVersion("1.2.4");
+    return {
+      oldAgentStatus: oldAgent.status,
+      currentAgentOk: currentAgent.ok,
+      currentAgentStatus: currentAgent.status
+    };
+  }, code);
+
+  expect(joins).toEqual({
+    oldAgentStatus: "incompatible_agent",
+    currentAgentOk: true,
+    currentAgentStatus: "waiting"
+  });
 });
 
 test("host onboarding shows an error when starting a session takes over 30 seconds", async () => {
@@ -1694,7 +1805,7 @@ test("host onboarding shows an error when starting a session takes over 30 secon
       agent: "BridgeX Host Agent",
       applicationId: "com.bridgex.hostagent",
       apiVersion: 2,
-      version: "1.2.3",
+      version: "1.2.4",
       status: "running",
       backendStatus: "connected",
       capabilities: [
@@ -1724,7 +1835,7 @@ test("host onboarding shows the session service error and allows retry", async (
       agent: "BridgeX Host Agent",
       applicationId: "com.bridgex.hostagent",
       apiVersion: 2,
-      version: "1.2.3",
+      version: "1.2.4",
       status: "running",
       backendStatus: "connected",
       capabilities: [

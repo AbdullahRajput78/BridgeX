@@ -16,7 +16,7 @@ const HOST_AGENT_REQUIRED_CAPABILITIES = [
   "multi-display",
   "session-handoff"
 ];
-const HOST_AGENT_MINIMUM_VERSION = "1.2.3";
+const HOST_AGENT_MINIMUM_VERSION = "1.2.4";
 const HOST_AGENT_POLL_INTERVAL_MS = 2500;
 const HOST_SESSION_START_TIMEOUT_MS = 30000;
 const GUEST_PERMISSION_MODES = [
@@ -2055,20 +2055,34 @@ async function startSession({ requireAgent = false } = {}) {
           "agent_session_busy",
           "agent_unavailable",
           "forbidden",
-          "invalid_session_handoff"
+          "invalid_session_handoff",
+          "origin_rejected",
+          "backend_error",
+          "timeout",
+          "version_too_old",
+          "socket_error"
         ].includes(errorBody.error) ? errorBody.error : "unknown";
         console.warn("[Host Agent attach] Rejected.", {
           url: HOST_AGENT_ATTACH_URL,
           httpStatus: attachResponse.status,
           errorCode
         });
-        const message = errorCode === "agent_session_busy"
-          ? "The Host Agent is already connected to another session. End that session in its website tab, then retry."
-          : errorCode === "forbidden"
-            ? "The Host Agent is not configured to trust this website address. Reinstall it with this website's origin or use its configured website."
-            : errorCode === "invalid_session_handoff"
-              ? "The Host Agent rejected the session handoff. Refresh the page and retry."
-              : `The background Host Agent rejected the session handoff (HTTP ${attachResponse.status}). Restart it and retry.`;
+        let message;
+        if (errorCode === "agent_session_busy") {
+          message = "The Host Agent is already connected to another session. End that session in its website tab, then retry.";
+        } else if (errorCode === "forbidden") {
+          message = "The Host Agent rejected this website origin. Reinstall it with the exact approved website origin.";
+        } else if (errorCode === "origin_rejected") {
+          message = "The backend rejected the Agent session lookup origin. Check the backend's exact HTTPS origin configuration.";
+        } else if (["backend_error", "timeout"].includes(errorCode)) {
+          message = errorBody && typeof errorBody.message === "string"
+            ? `The Host Agent could not verify the session: ${errorBody.message}`
+            : `The Host Agent could not verify the session (HTTP ${attachResponse.status}).`;
+        } else if (errorCode === "invalid_session_handoff") {
+          message = "The Host Agent rejected the session handoff. Refresh the page and retry.";
+        } else {
+          message = `The background Host Agent rejected the session handoff (HTTP ${attachResponse.status}). Restart it and retry.`;
+        }
         throw new Error(message);
       }
       console.info("[Host Agent attach] Accepted.", {
@@ -2190,8 +2204,11 @@ function beginHostSessionFromLanding() {
 function renderHostAgentInline() {
   const release = hostAgentRelease;
   const downloadAvailable = Boolean(release && release.downloadAvailable && release.downloadUrl);
+  const releaseVersion = release && typeof release.version === "string"
+    ? release.version
+    : HOST_AGENT_MINIMUM_VERSION;
   const downloadButton = downloadAvailable
-    ? `<a class="button button-primary" data-action="download-host-agent" href="${escapeHtml(release.downloadUrl)}">Download BridgeX Agent</a>`
+    ? `<a class="button button-primary" data-action="download-host-agent" href="${escapeHtml(release.downloadUrl)}">Download BridgeX Agent ${escapeHtml(releaseVersion)}</a>`
     : "";
   let title = "Checking Host Agent...";
   let copy = "BridgeX is checking the local Agent and backend connection. This page will stay open.";
@@ -2209,7 +2226,7 @@ function renderHostAgentInline() {
         : `BridgeX Host Agent ${hostAgentStatus.version} is running and the backend is reachable.`;
   } else if (hostAgentStatus.state === "outdated") {
     title = "Agent Update Required";
-    copy = `Agent ${hostAgentStatus.version} is older than the supported version. Install the current release to continue.`;
+    copy = `Agent ${hostAgentStatus.version} is older than supported version ${releaseVersion}. Install the current release to continue.`;
   } else if (hostAgentStatus.state === "backend-disconnected") {
     title = "Agent Disconnected";
     copy = "The Agent is running, but it cannot reach the BridgeX backend. Check your connection and retry.";
@@ -2310,8 +2327,9 @@ function landingPage() {
               <h2>Create a pass for your helper</h2>
               <p>Share a one-time code. Your computer stays private until you approve the request.</p>
               <div class="hero-actions">
-                <button class="button button-primary" type="button" data-action="create-host-session">
-                  Create Session <span aria-hidden="true">↗</span>
+                <button class="button button-primary" type="button" data-action="create-host-session"
+                  ${hostSessionStarting ? "disabled" : ""}>
+                  ${hostSessionStarting ? "Starting session…" : "Create Session"} <span aria-hidden="true">↗</span>
                 </button>
               </div>
               <p class="form-error" data-error="create" role="alert"></p>
@@ -3310,6 +3328,7 @@ async function refreshHostAgentStatus() {
   } catch (error) {
     const localAccessBlocked = error.name === "NotAllowedError" ||
       error.name === "SecurityError" ||
+      error.name === "TypeError" ||
       /local network|private network/i.test(error.message || "");
     console.warn("[Host Agent detection] Connection result", {
       url: HOST_AGENT_HEALTH_URL,
@@ -3978,7 +3997,9 @@ function connectSessionSocket(role, code, expiresAt) {
                 : "This code is no longer available.";
         if (role === "host" && hostAgentBridgeMode) {
           reportHostAgentDiagnostic("session_failed", {
-            code: timeoutError ? "session_join_timeout" :
+            code: timeoutError ? "timeout" :
+              result && result.status === "incompatible_agent" ? "version_too_old" :
+              result && result.status === "rate_limited" ? "rate_limited" :
               result && result.status || "session_join_failed",
             message
           });
@@ -4524,8 +4545,12 @@ function connectSessionSocket(role, code, expiresAt) {
         const context = error && error.context && Number.isInteger(error.context.status)
           ? `HTTP ${error.context.status}` : "";
         reportHostAgentDiagnostic("socket_connect_error", {
-          code: error && error.type || error && error.name || "socket_connect_error",
+          code: "socket_error",
           message,
+          errorName: error && error.name || "Error",
+          errorMessage: message,
+          errorCause: error && error.cause
+            ? String(error.cause).slice(0, 180) : "",
           description: error && error.description
             ? String(error.description).slice(0, 180) : "",
           context
@@ -5239,6 +5264,36 @@ function handleHostForceEnd(data) {
 }
 
 if (window.bridgeXHost) {
+  if (typeof window.bridgeXHost.onCreateAgentSession === "function") {
+    window.bridgeXHost.onCreateAgentSession(() => {
+      if (hostSessionStarting) {
+        return;
+      }
+      const currentSession = readSession();
+      if (currentSession && currentSession.role === "host" &&
+          ["waiting", "approved"].includes(currentSession.status)) {
+        goTo("create");
+        render();
+        return;
+      }
+      hostAgentBridgeMode = false;
+      hostAgentBridgeConnected = false;
+      hostAgentBridgeToken = null;
+      hostAgentBridgeVersion = null;
+      hostAgentExternalAttached = false;
+      hostAgentExternalSession = false;
+      hostSessionStartError = "";
+      hostSessionStartTimedOut = false;
+      hostSessionRequested = false;
+      hostOnboardingVisible = false;
+      hostSessionStarting = true;
+      sessionStorage.removeItem("bridgex-agent-token");
+      sessionStorage.removeItem("bridgex-agent-version");
+      goTo("");
+      render();
+      startSession({ requireAgent: false });
+    });
+  }
   if (typeof window.bridgeXHost.onCredentialProtectionStatus === "function") {
     window.bridgeXHost.onCredentialProtectionStatus(applyCredentialProtectionStatus);
   }
@@ -5255,18 +5310,19 @@ if (window.bridgeXHost) {
       reportHostAgentDiagnostic("session_create_requested");
       try {
         if (!handoff || typeof handoff.agentVersion !== "string" ||
-            !/^\d+\.\d+\.\d+$/.test(handoff.agentVersion)) {
+            !/^\d+\.\d+\.\d+$/.test(handoff.agentVersion) ||
+            typeof handoff.code !== "string" ||
+            !/^[A-Z0-9]{6}$/.test(handoff.code) ||
+            typeof handoff.token !== "string" ||
+            !/^[a-f0-9]{64}$/i.test(handoff.token)) {
           throw new Error("The Host Agent did not provide a valid version.");
         }
-        const response = await fetch(backendUrl(`/api/sessions/${encodeURIComponent(handoff.code)}`), {
-          cache: "no-store",
-          credentials: "include",
-          signal: AbortSignal.timeout(10000)
-        });
-        if (!response.ok) {
-          throw new Error("The requested BridgeX session is no longer available.");
+        if (!handoff.sessionInfo ||
+            !["valid", "approved"].includes(handoff.sessionInfo.status) ||
+            !Number.isFinite(handoff.sessionInfo.expiresAt)) {
+          throw new Error("The Agent did not provide verified session details.");
         }
-        const sessionInfo = await response.json();
+        const sessionInfo = handoff.sessionInfo;
         hostAgentBridgeMode = true;
         hostAgentBridgeToken = handoff.token;
         hostAgentBridgeVersion = handoff.agentVersion;
@@ -5281,11 +5337,25 @@ if (window.bridgeXHost) {
         goTo("create");
         render();
       } catch (error) {
+        const errorMessage = error && error.message
+          ? error.message.slice(0, 180) : "Could not load the requested session.";
+        const errorCause = error && error.cause
+          ? typeof error.cause === "string"
+            ? error.cause.slice(0, 180)
+            : [
+              error.cause.code,
+              error.cause.name,
+              error.cause.message
+            ].filter(value => typeof value === "string").join(": ").slice(0, 180)
+          : "";
         reportHostAgentDiagnostic("session_failed", {
-          code: error && error.name === "TimeoutError"
-            ? "session_lookup_timeout" : "session_lookup_failed",
-          message: error && error.message
-            ? error.message.slice(0, 180) : "Could not load the requested session."
+          code: error && error.name === "TimeoutError" ? "timeout" : "backend_error",
+          message: errorMessage,
+          stage: "handoff_validation",
+          url: `${BACKEND_URL || window.location.origin}/api/sessions/:code`,
+          errorName: error && error.name || "Error",
+          errorMessage,
+          errorCause
         });
         console.error("[Agent bridge] Could not attach to the website-created session:", error);
         hostAgentBridgeMode = true;

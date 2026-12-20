@@ -5,6 +5,9 @@ const phases = new Set([
 ]);
 
 contextBridge.exposeInMainWorld("bridgeXAgent", {
+  createSession() {
+    ipcRenderer.send("bridgex:create-agent-session");
+  },
   onDiagnostics(callback) {
     if (typeof callback !== "function") {
       return () => {};

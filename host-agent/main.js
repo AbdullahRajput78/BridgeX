@@ -1,5 +1,6 @@
 const path = require("node:path");
 const fs = require("node:fs");
+const { fileURLToPath } = require("node:url");
 const {
   app,
   BrowserWindow,
@@ -209,6 +210,26 @@ function logAgentDiagnostic(event, details = {}) {
   });
 }
 
+function safeSessionLookupUrl() {
+  return `${HOST_URL}/api/sessions/:code`;
+}
+
+function errorCauseDetails(error) {
+  const cause = error && error.cause;
+  if (!cause) {
+    return "";
+  }
+  if (typeof cause === "string") {
+    return safeDiagnosticText(cause, "");
+  }
+  const parts = [
+    typeof cause.code === "string" ? cause.code : "",
+    typeof cause.name === "string" ? cause.name : "",
+    typeof cause.message === "string" ? cause.message : ""
+  ].filter(Boolean);
+  return safeDiagnosticText(parts.join(": "), "");
+}
+
 function setAgentError(code, message) {
   agentPhase = "error";
   agentLastError = {
@@ -226,18 +247,25 @@ function clearAgentSessionTimeout() {
 }
 
 function handleAgentAttachError(error) {
-  const code = error && error.code === "agent_session_busy"
-    ? "agent_session_busy" : "agent_attach_rejected";
+  const code = error && typeof error.code === "string"
+    ? safeDiagnosticCode(error.code) : "agent_attach_rejected";
   const message = code === "agent_session_busy"
     ? "The Host Agent is already attached to another session."
-    : "The Host Agent could not accept this session handoff.";
+    : error && typeof error.message === "string"
+      ? safeDiagnosticText(error.message)
+      : "The Host Agent could not accept this session handoff.";
   if (code === "agent_session_busy" && agentSessionCode) {
     logAgentDiagnostic("session_failed", { stage: "attach", code, message });
     return;
   }
   clearAgentSessionTimeout();
   setAgentError(code, message);
-  logAgentDiagnostic("session_failed", { stage: "attach", code, message });
+  logAgentDiagnostic("session_failed", {
+    ...(error && error.diagnosticDetails || {}),
+    stage: error && error.stage || "attach",
+    code,
+    message
+  });
 }
 
 function loadLocalState() {
@@ -509,6 +537,58 @@ function isTrustedSender(event) {
   }
 }
 
+function isTrustedIntroSender(event) {
+  const frame = event.senderFrame;
+  if (!introWindow || event.sender !== introWindow.webContents ||
+      frame !== introWindow.webContents.mainFrame || !frame) {
+    return false;
+  }
+  try {
+    const frameUrl = new URL(frame.url);
+    frameUrl.search = "";
+    frameUrl.hash = "";
+    return path.resolve(fileURLToPath(frameUrl)).toLowerCase() ===
+      path.resolve(__dirname, "agent-intro.html").toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function openFallbackSessionWindow() {
+  if (agentSessionCode || pendingAgentAttach) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createAgentRenderer();
+  }
+  const startSession = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send("bridgex:create-fallback-session");
+  };
+  if (mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.once("did-finish-load", startSession);
+  } else {
+    startSession();
+  }
+}
+
+ipcMain.on("bridgex:create-agent-session", event => {
+  if (!isTrustedIntroSender(event)) {
+    return;
+  }
+  agentAttachReceivedAt = Date.now();
+  logAgentDiagnostic("fallback_session_requested");
+  openFallbackSessionWindow();
+});
+
 ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
   if (!isTrustedSender(event) || !report || typeof report.event !== "string") {
     return;
@@ -526,6 +606,18 @@ ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
   const message = safeDiagnosticText(report.message);
   const description = safeDiagnosticText(report.description, "");
   const context = safeDiagnosticText(report.context, "");
+  const stage = safeDiagnosticCode(report.stage);
+  const errorName = safeDiagnosticCode(report.errorName);
+  const errorMessage = safeDiagnosticText(report.errorMessage, "");
+  const errorCause = safeDiagnosticText(report.errorCause, "");
+  const url = report.url === `${HOST_URL}/api/sessions/:code`
+    ? report.url : "";
+  const httpStatus = Number.isInteger(report.httpStatus) &&
+    report.httpStatus >= 100 && report.httpStatus <= 599
+    ? report.httpStatus : null;
+  const durationMs = Number.isInteger(report.durationMs) &&
+    report.durationMs >= 0 && report.durationMs <= 30000
+    ? report.durationMs : null;
   const transport = typeof report.transport === "string" &&
     /^[a-z-]{1,24}$/i.test(report.transport) ? report.transport : "unknown";
 
@@ -543,8 +635,17 @@ ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
   } else if (report.event === "socket_connect_error") {
     clearAgentSessionTimeout();
     backendSocketStatus = "disconnected";
-    setAgentError(code, message);
-    logAgentDiagnostic("socket_connect_error", { code, message, description, context });
+    setAgentError("socket_error", message);
+    logAgentDiagnostic("socket_connect_error", {
+      code: "socket_error",
+      message,
+      description,
+      context,
+      errorName,
+      errorMessage,
+      errorCause,
+      httpStatus
+    });
   } else if (report.event === "session_created") {
     clearAgentSessionTimeout();
     backendSocketStatus = "connected";
@@ -555,7 +656,17 @@ ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
   } else if (report.event === "session_failed") {
     clearAgentSessionTimeout();
     setAgentError(code, message);
-    logAgentDiagnostic("session_failed", { code, message });
+    logAgentDiagnostic("session_failed", {
+      code,
+      message,
+      stage,
+      url,
+      errorName,
+      errorMessage,
+      errorCause,
+      httpStatus,
+      durationMs
+    });
   } else if (report.event === "socket_disconnected") {
     clearAgentSessionTimeout();
     backendSocketStatus = "disconnected";
@@ -1329,10 +1440,12 @@ async function chooseSelectedSource(request, callback) {
   }
 }
 
-function queueAgentSession(session) {
+async function queueAgentSession(session) {
   if (!session || !/^[A-Z0-9]{6}$/.test(session.code) ||
       typeof session.token !== "string" || !/^[a-f0-9]{64}$/i.test(session.token)) {
-    throw new Error("The requested Agent session handoff was invalid.");
+    const error = new Error("The requested Agent session handoff was invalid.");
+    error.code = "invalid_session_handoff";
+    throw error;
   }
   if ((agentSessionCode && agentSessionCode !== session.code) ||
       (pendingAgentAttach && pendingAgentAttach.code !== session.code)) {
@@ -1352,7 +1465,7 @@ function queueAgentSession(session) {
     if (agentPhase === "ready" || agentPhase === "error") {
       return;
     }
-    const code = "session_start_timeout";
+    const code = "timeout";
     const message = "The Host Agent did not complete session startup within 30 seconds.";
     setAgentError(code, message);
     logAgentDiagnostic("session_failed", {
@@ -1362,11 +1475,91 @@ function queueAgentSession(session) {
     });
   }, AGENT_SESSION_START_TIMEOUT_MS);
   publishAgentDiagnostics();
+
+  const lookupStartedAt = Date.now();
+  const sessionUrl = new URL(
+    `/api/sessions/${encodeURIComponent(session.code)}`,
+    HOST_URL
+  ).href;
+  logAgentDiagnostic("session_lookup_started", {
+    method: "GET",
+    url: safeSessionLookupUrl(),
+    credentials: "omit"
+  });
+  agentPhase = "creating_session";
+  publishAgentDiagnostics();
+
+  let sessionInfo;
+  try {
+    const response = await fetch(sessionUrl, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!response.ok) {
+      const error = new Error(
+        `Session lookup failed with HTTP ${response.status}.`
+      );
+      error.name = "BackendResponseError";
+      error.statusCode = response.status;
+      error.code = response.status === 403 ? "origin_rejected" : "backend_error";
+      if (response.status === 404 || response.status === 410) {
+        error.message += " The session may have expired or is unavailable on this backend instance.";
+      }
+      throw error;
+    }
+    sessionInfo = await response.json();
+    if (!sessionInfo || !["valid", "approved"].includes(sessionInfo.status) ||
+        !Number.isFinite(sessionInfo.expiresAt)) {
+      const error = new Error("The backend returned invalid session details.");
+      error.name = "BackendResponseError";
+      error.statusCode = response.status;
+      error.code = "backend_error";
+      throw error;
+    }
+    logAgentDiagnostic("session_lookup_completed", {
+      httpStatus: response.status,
+      durationMs: Date.now() - lookupStartedAt
+    });
+  } catch (cause) {
+    const durationMs = Date.now() - lookupStartedAt;
+    const timedOut = cause && ["TimeoutError", "AbortError"].includes(cause.name);
+    const code = cause && cause.code === "origin_rejected"
+      ? "origin_rejected" : timedOut ? "timeout" : "backend_error";
+    const httpStatus = Number.isInteger(cause && cause.statusCode)
+      ? cause.statusCode : null;
+    const errorMessage = safeDiagnosticText(cause && cause.message);
+    const errorCause = errorCauseDetails(cause);
+    const message = timedOut
+      ? "Backend session lookup timed out after 10 seconds."
+      : errorMessage;
+    const error = new Error(message, { cause });
+    error.code = code;
+    error.statusCode = httpStatus || (timedOut ? 504 : 502);
+    error.stage = "session_lookup";
+    error.diagnosticDetails = {
+      url: safeSessionLookupUrl(),
+      errorName: safeDiagnosticCode(cause && cause.name),
+      errorMessage,
+      errorCause,
+      httpStatus,
+      durationMs
+    };
+    throw error;
+  }
+
   pendingAgentAttach = {
     code: session.code,
     token: session.token,
-    agentVersion: HOST_AGENT_VERSION
+    agentVersion: HOST_AGENT_VERSION,
+    sessionInfo
   };
+  logAgentDiagnostic("session_lookup_ready", {
+    durationMs: Date.now() - lookupStartedAt
+  });
   if (!mainWindow || mainWindow.isDestroyed()) {
     createAgentRenderer();
   }
