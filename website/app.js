@@ -45,6 +45,7 @@ const credentialRegionsByDisplay = new Map();
 const pendingDisplayCaptures = new Map();
 const pendingScreenAssignments = new Map();
 const pendingDisplaySelections = new Map();
+const pendingDisplaySelectionRequests = new Set();
 const pendingPermissionSelections = new Map();
 let displayCaptureQueue = Promise.resolve();
 let displayCaptureGeneration = 0;
@@ -60,6 +61,11 @@ const rtcCandidateTypesSeen = new Set();
 const rtcCandidateTypesByConnection = new WeakMap();
 const rtcConnectionTimeouts = new Map();
 const loggedSelectedCandidatePairs = new WeakSet();
+let agentDiagnosticCapture = null;
+let agentDiagnosticLoopback = null;
+let agentDiagnosticNetworkConnection = null;
+let agentDiagnosticNetworkResolve = null;
+let agentDiagnosticNetworkTimer = null;
 let screenSharingAvailable = false;
 let pendingRemoteMove = null;
 let remoteMoveFrame = null;
@@ -157,7 +163,7 @@ function saveSession(session) {
 }
 
 function rtcStatusClass(status) {
-  return status === "Connected" || status.startsWith("Sharing display ")
+  return status === "Connected" || status.startsWith("Sharing ")
     ? "is-connected"
     : status === "Disconnected" || status.startsWith("Could not establish")
       ? "is-ended" : "";
@@ -1494,7 +1500,7 @@ function updateHostConnectionStatus() {
     display.displayId === connectedParticipant.assignedDisplayId
   );
   const status = connectedParticipant
-    ? `Sharing display ${connectedDisplay && connectedDisplay.name || "selected display"}`
+    ? `Sharing ${connectedDisplay && connectedDisplay.name || "selected display"}`
     : peerStates.includes("connected") ? "Connected"
     : peerStates.some(state => ["new", "connecting"].includes(state))
       ? "Connecting"
@@ -1849,7 +1855,7 @@ function createHostPeerConnection(participantId, displayId, stream) {
       const displayName = getHostDisplayInventory()?.displays.find(display =>
         display.displayId === record.displayId
       )?.name || "selected display";
-      updateRtcStatus(`Sharing display ${displayName}`);
+      updateRtcStatus(`Sharing ${displayName}`);
       logSelectedCandidatePair(connection, "host");
     } else if (connection.iceConnectionState === "failed") {
       clearRtcConnectionTimeout(connection);
@@ -1975,8 +1981,10 @@ function captureHostDisplay(displayId) {
       return cached;
     }
     if (hasMonitorSelectionApi()) {
-      const inventory = await window.bridgeXHost.selectDisplay(displayId);
-      updateMonitorInventory(inventory);
+      if (getHostDisplayInventory()?.selectedDisplayId !== displayId) {
+        const inventory = await window.bridgeXHost.selectDisplay(displayId);
+        updateMonitorInventory(inventory);
+      }
     } else if (displayId !== "browser-default") {
       throw new Error("This browser host can share only its single selected screen.");
     }
@@ -2039,6 +2047,7 @@ function captureHostDisplay(displayId) {
       errorName: error.name,
       message: error.message
     });
+    updateRtcStatus(`Screen capture failed: ${formatError(error)}`);
     throw error;
   });
   displayCaptureQueue = capture.then(() => undefined, () => undefined);
@@ -2050,6 +2059,463 @@ function captureHostDisplay(displayId) {
   };
   capture.then(clearPending, clearPending);
   return capture;
+}
+
+function reportAgentDiagnosticTest(result) {
+  if (window.bridgeXHost &&
+      typeof window.bridgeXHost.reportAgentTestResult === "function") {
+    window.bridgeXHost.reportAgentTestResult(result);
+  }
+}
+
+function stopAgentDiagnosticTests(reportStopped = true) {
+  const stoppedLoopback = stopAgentDiagnosticLoopback();
+  if (stoppedLoopback) {
+    if (reportStopped) {
+      reportAgentDiagnosticTest({
+        testName: "loopback",
+        state: "stopped",
+        status: "Video loopback test stopped."
+      });
+    }
+  }
+  stopAgentDiagnosticNetworkTest(reportStopped);
+  if (agentDiagnosticCapture) {
+    const capture = agentDiagnosticCapture;
+    clearInterval(capture.previewTimer);
+    capture.video.pause();
+    capture.video.srcObject = null;
+    capture.video.remove();
+    agentDiagnosticCapture = null;
+    const session = readSession();
+    if (!session || session.role !== "host" ||
+        !["waiting", "approved"].includes(session.status)) {
+      stopCredentialCapture(capture.displayId);
+    }
+    if (reportStopped) {
+      reportAgentDiagnosticTest({
+        testName: "capture",
+        state: "stopped",
+        status: "Screen capture diagnostic stopped."
+      });
+    }
+  }
+}
+
+function stopAgentDiagnosticLoopback() {
+  if (!agentDiagnosticLoopback) {
+    return false;
+  }
+  const loopback = agentDiagnosticLoopback;
+  agentDiagnosticLoopback = null;
+  clearTimeout(loopback.timeout);
+  if (loopback.frameTimer) {
+    clearInterval(loopback.frameTimer);
+  }
+  if (loopback.video) {
+    loopback.video.pause();
+    loopback.video.srcObject = null;
+    loopback.video.remove();
+  }
+  loopback.local.close();
+  loopback.remote.close();
+  return true;
+}
+
+function stopAgentDiagnosticNetworkTest(reportStopped = true) {
+  if (!agentDiagnosticNetworkConnection) {
+    return false;
+  }
+  const connection = agentDiagnosticNetworkConnection;
+  agentDiagnosticNetworkConnection = null;
+  clearTimeout(agentDiagnosticNetworkTimer);
+  agentDiagnosticNetworkTimer = null;
+  if (agentDiagnosticNetworkResolve) {
+    const resolve = agentDiagnosticNetworkResolve;
+    agentDiagnosticNetworkResolve = null;
+    resolve(false);
+  }
+  connection.close();
+  if (reportStopped) {
+    reportAgentDiagnosticTest({
+      testName: "network",
+      state: "stopped",
+      status: "Network and TURN test stopped."
+    });
+  }
+  return true;
+}
+
+function diagnosticFailure(testName, error) {
+  const errorName = error && typeof error.name === "string" ? error.name : "Error";
+  const errorMessage = error && typeof error.message === "string"
+    ? error.message : "The diagnostic failed.";
+  reportAgentDiagnosticTest({
+    testName,
+    state: "failed",
+    status: `${testName === "capture" ? "Screen capture" :
+      testName === "loopback" ? "Video loopback" : "Network and TURN"} test failed.`,
+    errorName,
+    errorMessage
+  });
+}
+
+async function startAgentDiagnosticCapture(requestedDisplayId) {
+  const session = readSession();
+  if (session && session.role === "host" &&
+      ["waiting", "approved"].includes(session.status)) {
+    throw new Error("End the active host session before testing capture.");
+  }
+  stopAgentDiagnosticTests(false);
+  const inventory = getHostDisplayInventory();
+  const displayId = requestedDisplayId || inventory?.selectedDisplayId || defaultDisplayId;
+  const display = inventory?.displays.find(item =>
+    item.displayId === displayId && item.available
+  );
+  if (!display || !["screen", "browser-picker"].includes(display.type)) {
+    throw new Error("Choose an available screen before running the capture test.");
+  }
+  rtcDiagnosticStartedAt = performance.now();
+  rtcCandidateTypesSeen.clear();
+  reportAgentDiagnosticTest({
+    testName: "capture",
+    state: "starting",
+    status: "Starting screen capture."
+  });
+  const stream = await captureHostDisplay(displayId);
+  const track = stream.getVideoTracks()[0];
+  if (!track || track.readyState !== "live") {
+    throw new Error("Screen capture returned no live video track.");
+  }
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.srcObject = stream;
+  video.style.position = "fixed";
+  video.style.left = "-10000px";
+  document.body.appendChild(video);
+  try {
+    await video.play();
+  } catch (error) {
+    video.remove();
+    stopCredentialCapture(displayId);
+    throw error;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 180;
+  const capture = {
+    displayId,
+    stream,
+    track,
+    video,
+    canvas,
+    previewTimer: null
+  };
+  agentDiagnosticCapture = capture;
+  const settings = track.getSettings();
+  const width = Number.isInteger(settings.width) ? settings.width : display.width || 0;
+  const height = Number.isInteger(settings.height) ? settings.height : display.height || 0;
+  const reportPreview = () => {
+    if (!video.videoWidth || !video.videoHeight ||
+        agentDiagnosticCapture !== capture) {
+      return;
+    }
+    try {
+      const context = canvas.getContext("2d");
+      if (!context) {
+        throw new Error("Could not create the screen preview.");
+      }
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      reportAgentDiagnosticTest({
+        testName: "capture",
+        state: "passed",
+        status: `Capture live: ${display.name} · ${inventory.displays.length} display(s) · ${track.readyState} · ${width} × ${height}.`,
+        displayName: display.name,
+        displayCount: inventory.displays.length,
+        trackReadyState: track.readyState,
+        width,
+        height,
+        preview: canvas.toDataURL("image/jpeg", 0.55)
+      });
+    } catch (error) {
+      clearInterval(capture.previewTimer);
+      diagnosticFailure("capture", error);
+    }
+  };
+  capture.previewTimer = setInterval(reportPreview, 1000);
+  track.addEventListener("ended", () => {
+    if (agentDiagnosticCapture === capture) {
+      diagnosticFailure("capture", new Error("The screen capture track ended."));
+    }
+  }, { once: true });
+  reportPreview();
+}
+
+function reportAgentLoopbackState() {
+  if (!agentDiagnosticLoopback) {
+    return;
+  }
+  const { local, remote, frameCount } = agentDiagnosticLoopback;
+  const localIceState = local.iceConnectionState;
+  const remoteIceState = remote.iceConnectionState;
+  const localConnectionState = local.connectionState;
+  const remoteConnectionState = remote.connectionState;
+  const connected = localConnectionState === "connected" &&
+    remoteConnectionState === "connected";
+  const failed = [localConnectionState, remoteConnectionState]
+    .some(state => state === "failed" || state === "closed");
+  const state = connected ? "passed" : failed ? "failed" : "running";
+  const status = `Local ICE ${localIceState}; remote ICE ${remoteIceState}; ` +
+    `local connection ${localConnectionState}; remote connection ${remoteConnectionState}; ` +
+    `${frameCount} frame(s).`;
+  reportAgentDiagnosticTest({
+    testName: "loopback",
+    state,
+    status: connected ? `Loopback connected. ${status}` : status,
+    localIceState,
+    remoteIceState,
+    localConnectionState,
+    remoteConnectionState,
+    frameCount
+  });
+  if (connected || failed) {
+    clearTimeout(agentDiagnosticLoopback.timeout);
+    agentDiagnosticLoopback.timeout = null;
+  }
+}
+
+async function startAgentDiagnosticLoopback() {
+  const capture = agentDiagnosticCapture;
+  if (!capture || capture.track.readyState !== "live") {
+    throw new Error("Run Test screen capture first and keep its track live.");
+  }
+  if (agentDiagnosticLoopback) {
+    stopAgentDiagnosticLoopback();
+  }
+  const local = new RTCPeerConnection({ iceServers: [] });
+  const remote = new RTCPeerConnection({ iceServers: [] });
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.style.position = "fixed";
+  video.style.left = "-10000px";
+  document.body.appendChild(video);
+  const loopback = {
+    local,
+    remote,
+    video,
+    frameCount: 0,
+    lastFrameReportAt: 0,
+    frameTimer: null,
+    timeout: null,
+    remoteReady: false,
+    localReady: false,
+    queuedCandidatesForRemote: [],
+    queuedCandidatesForLocal: []
+  };
+  agentDiagnosticLoopback = loopback;
+  const forwardCandidate = async (target, candidate) => {
+    if (!candidate) {
+      return;
+    }
+    const targetReady = target === remote ? loopback.remoteReady : loopback.localReady;
+    if (!targetReady) {
+      const queuedCandidates = target === remote
+        ? loopback.queuedCandidatesForRemote : loopback.queuedCandidatesForLocal;
+      queuedCandidates.push(candidate);
+      return;
+    }
+    await target.addIceCandidate(candidate);
+  };
+  local.onicecandidate = event => {
+    forwardCandidate(remote, event.candidate).catch(error =>
+      diagnosticFailure("loopback", error));
+  };
+  remote.onicecandidate = event => {
+    forwardCandidate(local, event.candidate).catch(error =>
+      diagnosticFailure("loopback", error));
+  };
+  remote.ontrack = event => {
+    video.srcObject = event.streams[0] || new MediaStream([event.track]);
+    video.play().catch(error => diagnosticFailure("loopback", error));
+    if (typeof video.requestVideoFrameCallback === "function") {
+      const countFrame = now => {
+        if (agentDiagnosticLoopback !== loopback) {
+          return;
+        }
+        loopback.frameCount += 1;
+        if (now - loopback.lastFrameReportAt >= 1000) {
+          loopback.lastFrameReportAt = now;
+          reportAgentLoopbackState();
+        }
+        video.requestVideoFrameCallback(countFrame);
+      };
+      video.requestVideoFrameCallback(countFrame);
+    } else {
+      let lastTime = -1;
+      loopback.frameTimer = setInterval(() => {
+        if (video.currentTime > lastTime) {
+          lastTime = video.currentTime;
+          loopback.frameCount += 1;
+          reportAgentLoopbackState();
+        }
+      }, 500);
+    }
+  };
+  local.onconnectionstatechange = reportAgentLoopbackState;
+  remote.onconnectionstatechange = reportAgentLoopbackState;
+  local.oniceconnectionstatechange = reportAgentLoopbackState;
+  remote.oniceconnectionstatechange = reportAgentLoopbackState;
+  try {
+    local.addTrack(capture.track, capture.stream);
+    const offer = await local.createOffer();
+    await local.setLocalDescription(offer);
+    await remote.setRemoteDescription(offer);
+    loopback.remoteReady = true;
+    for (const candidate of loopback.queuedCandidatesForRemote.splice(0)) {
+      await remote.addIceCandidate(candidate);
+    }
+    const answer = await remote.createAnswer();
+    await remote.setLocalDescription(answer);
+    await local.setRemoteDescription(answer);
+    loopback.localReady = true;
+    for (const candidate of loopback.queuedCandidatesForLocal.splice(0)) {
+      await local.addIceCandidate(candidate);
+    }
+    if (local.connectionState !== "connected") {
+      loopback.timeout = setTimeout(() => {
+        if (agentDiagnosticLoopback === loopback &&
+            local.connectionState !== "connected") {
+          diagnosticFailure("loopback", new Error(
+            `Loopback timed out. ICE states: local ${local.iceConnectionState}, remote ${remote.iceConnectionState}.`
+          ));
+        }
+      }, 12000);
+    }
+    reportAgentLoopbackState();
+  } catch (error) {
+    if (agentDiagnosticLoopback === loopback) {
+      stopAgentDiagnosticLoopback();
+    }
+    throw error;
+  }
+}
+
+async function startAgentDiagnosticNetworkTest() {
+  const configuredBackendUrl = window.BRIDGEX_CONFIG &&
+    typeof window.BRIDGEX_CONFIG.backendUrl === "string"
+    ? window.BRIDGEX_CONFIG.backendUrl.trim() : "";
+  let backendUrl = window.location.origin;
+  if (configuredBackendUrl) {
+    try {
+      backendUrl = new URL(configuredBackendUrl).origin;
+    } catch {
+      throw new Error("The configured backend URL is invalid.");
+    }
+  }
+  const endpoint = new URL("/api/diagnostics/ice-servers", backendUrl);
+  const response = await fetch(endpoint, {
+    cache: "no-store",
+    credentials: "omit",
+    headers: { Accept: "application/json" }
+  });
+  if (!response.ok) {
+    throw new Error(`Backend ICE diagnostics request failed (${response.status}).`);
+  }
+  const configuration = await response.json();
+  if (!configuration || !Array.isArray(configuration.iceServers) ||
+      !Array.isArray(configuration.serverTypes) ||
+      typeof configuration.turnConfigured !== "boolean") {
+    throw new Error("The backend returned an invalid ICE diagnostics response.");
+  }
+  const serverTypes = [...new Set(configuration.serverTypes.map(type =>
+    type === "stuns" ? "stun" : type === "turns" ? "turn" : type
+  ).filter(type => ["stun", "turn"].includes(type)))];
+  const counts = { host: 0, srflx: 0, relay: 0 };
+  stopAgentDiagnosticNetworkTest(false);
+  const connection = new RTCPeerConnection({ iceServers: configuration.iceServers });
+  agentDiagnosticNetworkConnection = connection;
+  connection.createDataChannel("bridgex-diagnostics");
+  const gatheringComplete = new Promise(resolve => {
+    agentDiagnosticNetworkTimer = setTimeout(() => {
+      if (agentDiagnosticNetworkResolve === resolve) {
+        agentDiagnosticNetworkResolve = null;
+      }
+      resolve(false);
+    }, 12000);
+    agentDiagnosticNetworkResolve = resolve;
+    connection.onicecandidate = event => {
+      if (event.candidate) {
+        const type = event.candidate.candidate.match(/\btyp\s+(host|srflx|relay)\b/i);
+        if (type) {
+          counts[type[1].toLowerCase()] += 1;
+        }
+      } else {
+        clearTimeout(agentDiagnosticNetworkTimer);
+        agentDiagnosticNetworkTimer = null;
+        if (agentDiagnosticNetworkResolve === resolve) {
+          agentDiagnosticNetworkResolve = null;
+        }
+        resolve(true);
+      }
+    };
+  });
+  let complete;
+  try {
+    const offer = await connection.createOffer();
+    await connection.setLocalDescription(offer);
+    complete = await gatheringComplete;
+  } catch (error) {
+    if (agentDiagnosticNetworkConnection === connection) {
+      stopAgentDiagnosticNetworkTest(false);
+    }
+    throw error;
+  }
+  if (agentDiagnosticNetworkConnection !== connection) {
+    return;
+  }
+  stopAgentDiagnosticNetworkTest(false);
+  const relayStatus = counts.relay > 0
+    ? `${counts.relay} relay candidate(s) gathered; TURN relay is available.`
+    : configuration.turnConfigured
+      ? "TURN is configured, but relay availability is unverified: this session-free test withholds TURN credentials."
+      : "No TURN relay is configured by the backend.";
+  reportAgentDiagnosticTest({
+    testName: "network",
+    state: "passed",
+    status: `Backend connected. ICE servers: ${serverTypes.join(", ") || "none"}. ` +
+      `Candidates — host: ${counts.host}, srflx: ${counts.srflx}, relay: ${counts.relay}. ` +
+      `${relayStatus}${complete ? "" : " Candidate gathering timed out."}`,
+    serverTypes,
+    turnConfigured: configuration.turnConfigured,
+    candidateCounts: counts
+  });
+}
+
+function runAgentDiagnosticTest(testName, selectedDisplayId) {
+  if (testName === "stop") {
+    stopAgentDiagnosticTests();
+    return true;
+  }
+  if (testName === "capture") {
+    startAgentDiagnosticCapture(selectedDisplayId).catch(error =>
+      diagnosticFailure("capture", error));
+  } else if (testName === "loopback") {
+    startAgentDiagnosticLoopback().catch(error =>
+      diagnosticFailure("loopback", error));
+  } else if (testName === "network") {
+    reportAgentDiagnosticTest({
+      testName: "network",
+      state: "starting",
+      status: "Connecting to backend and gathering ICE candidates."
+    });
+    startAgentDiagnosticNetworkTest().catch(error =>
+      diagnosticFailure("network", error));
+  } else {
+    return false;
+  }
+  return true;
 }
 
 async function startHostScreenShare(button, stream, participantId, displayId, permission = "view-only") {
@@ -3096,6 +3562,46 @@ function getActiveGuestCount(participants) {
   ).length;
 }
 
+function canApproveParticipantDisplay(participant) {
+  const inventory = getHostDisplayInventory();
+  const displayId = pendingDisplaySelections.get(participant.participantId) ||
+    defaultDisplayId;
+  return screenSharingAvailable && !participant.requiresName &&
+    !pendingDisplaySelectionRequests.has(participant.participantId) &&
+    (!hasMonitorSelectionApi() || inventory?.selectedDisplayId === displayId) &&
+    inventory?.displays.some(display =>
+      display.displayId === displayId && display.available
+    );
+}
+
+function preparePendingHostDisplaySelections(participants) {
+  if (!hasMonitorSelectionApi()) {
+    return;
+  }
+  const inventory = getHostDisplayInventory();
+  for (const participant of participants) {
+    if (participant.status !== "pending" ||
+        pendingDisplaySelectionRequests.has(participant.participantId)) {
+      continue;
+    }
+    const displayId = pendingDisplaySelections.get(participant.participantId) ||
+      defaultDisplayId;
+    const display = inventory?.displays.find(item =>
+      item.displayId === displayId && item.available
+    );
+    if (!display || inventory.selectedDisplayId === displayId) {
+      continue;
+    }
+    pendingDisplaySelectionRequests.add(participant.participantId);
+    selectHostDisplay(displayId).then(updateMonitorInventory).catch(error => {
+      setFormError("session", `Could not select the screen: ${formatError(error)}`);
+    }).finally(() => {
+      pendingDisplaySelectionRequests.delete(participant.participantId);
+      render();
+    });
+  }
+}
+
 function createPage(session) {
   if (!session || ["expired", "ended"].includes(session.status)) {
     return endedPage(session);
@@ -3129,7 +3635,7 @@ function createPage(session) {
         ${!hasHostInputBridge() ? `<p class="form-error" role="status">Remote mouse and keyboard control also requires the BridgeX Host Agent.</p>` : ""}
         ${screenSharingAvailable ? "" : `<p class="form-error" role="alert">Screen sharing is unavailable until you restart the backend server. Stop the current server in its terminal, then run <code>npm --prefix backend start</code> from the project folder.</p>`}
         <div class="request-actions">
-          <button class="button button-primary button-small" type="button" data-action="allow-request" data-participant-id="${escapeHtml(participant.participantId)}" ${screenSharingAvailable && !participant.requiresName && getHostDisplayInventory()?.displays.some(display => display.displayId === (pendingDisplaySelections.get(participant.participantId) || defaultDisplayId) && display.available) ? "" : "disabled"}>Allow</button>
+          <button class="button button-primary button-small" type="button" data-action="allow-request" data-participant-id="${escapeHtml(participant.participantId)}" ${canApproveParticipantDisplay(participant) ? "" : "disabled"}>Allow</button>
           <button class="button button-danger button-small" type="button" data-action="deny-request" data-participant-id="${escapeHtml(participant.participantId)}">Decline</button>
         </div>
       </div>`
@@ -4334,10 +4840,12 @@ function updateHostParticipants(participants, status, expiresAt, metadata = {}) 
     participant && typeof participant.participantId === "string" &&
     typeof participant.label === "string" && typeof participant.status === "string"
   );
+  preparePendingHostDisplaySelections(normalizedParticipants);
   for (const participantId of pendingDisplaySelections.keys()) {
     if (!normalizedParticipants.some(participant =>
       participant.participantId === participantId && participant.status === "pending")) {
       pendingDisplaySelections.delete(participantId);
+      pendingDisplaySelectionRequests.delete(participantId);
       pendingPermissionSelections.delete(participantId);
     }
   }
@@ -5321,6 +5829,18 @@ app.addEventListener("change", async event => {
     if (display && display.controlSupported === false) {
       pendingPermissionSelections.set(participantId, "view-only");
     }
+    if (hasMonitorSelectionApi() &&
+        getHostDisplayInventory()?.selectedDisplayId !== select.value) {
+      pendingDisplaySelectionRequests.add(participantId);
+      render();
+      selectHostDisplay(select.value).then(updateMonitorInventory).catch(error => {
+        setFormError("session", `Could not select the screen: ${formatError(error)}`);
+      }).finally(() => {
+        pendingDisplaySelectionRequests.delete(participantId);
+        render();
+      });
+      return;
+    }
     render();
     return;
   }
@@ -5840,6 +6360,9 @@ function handleHostForceEnd(data) {
   }
 }
 
+window.bridgeXRunAgentDiagnosticTest = (testName, selectedDisplayId) =>
+  runAgentDiagnosticTest(testName, selectedDisplayId);
+
 if (window.bridgeXHost) {
   if (typeof window.bridgeXHost.onCreateAgentSession === "function") {
     window.bridgeXHost.onCreateAgentSession(() => {
@@ -5955,6 +6478,9 @@ if (window.bridgeXHost) {
   }
   if (typeof window.bridgeXHost.onDisplaysChanged === "function") {
     window.bridgeXHost.onDisplaysChanged(updateMonitorInventory);
+  }
+  if (hasMonitorSelectionApi()) {
+    loadMonitorInventory();
   }
   if (typeof window.bridgeXHost.onViewOnly === "function") {
     window.bridgeXHost.onViewOnly(handleHostViewOnly);

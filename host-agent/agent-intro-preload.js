@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 const phases = new Set([
   "idle", "attach_received", "creating_session", "connecting_socket", "ready", "error"
 ]);
+const diagnosticTests = new Set(["capture", "loopback", "network"]);
+const diagnosticTestStates = new Set(["starting", "running", "passed", "failed", "stopped"]);
 
 contextBridge.exposeInMainWorld("bridgeXAgent", {
   createSession() {
@@ -13,6 +15,14 @@ contextBridge.exposeInMainWorld("bridgeXAgent", {
   },
   copyDiagnostics() {
     ipcRenderer.send("bridgex:copy-agent-diagnostics");
+  },
+  runDiagnosticTest(testName) {
+    if (diagnosticTests.has(testName)) {
+      ipcRenderer.send("bridgex:agent-diagnostics-test", testName);
+    }
+  },
+  stopDiagnosticTests() {
+    ipcRenderer.send("bridgex:agent-diagnostics-test", "stop");
   },
   onDiagnostics(callback) {
     if (typeof callback !== "function") {
@@ -47,5 +57,59 @@ contextBridge.exposeInMainWorld("bridgeXAgent", {
     };
     ipcRenderer.on("bridgex:agent-diagnostics", listener);
     return () => ipcRenderer.removeListener("bridgex:agent-diagnostics", listener);
+  },
+  onDiagnosticTestResult(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = (_event, result) => {
+      if (!result || !diagnosticTests.has(result.testName) ||
+          !diagnosticTestStates.has(result.state) ||
+          typeof result.status !== "string") {
+        return;
+      }
+      const safeResult = {
+        testName: result.testName,
+        state: result.state,
+        status: result.status.slice(0, 180)
+      };
+      for (const key of ["displayName", "trackReadyState", "errorName",
+        "errorMessage", "localIceState", "remoteIceState",
+        "localConnectionState", "remoteConnectionState"]) {
+        if (typeof result[key] === "string") {
+          safeResult[key] = result[key].slice(0, 180);
+        }
+      }
+      for (const key of ["displayCount", "width", "height", "frameCount"]) {
+        if (Number.isInteger(result[key]) && result[key] >= 0) {
+          safeResult[key] = result[key];
+        }
+      }
+      if (typeof result.turnConfigured === "boolean") {
+        safeResult.turnConfigured = result.turnConfigured;
+      }
+      if (result.candidateCounts && typeof result.candidateCounts === "object") {
+        safeResult.candidateCounts = {};
+        for (const type of ["host", "srflx", "relay"]) {
+          const count = result.candidateCounts[type];
+          if (Number.isInteger(count) && count >= 0 && count <= 10000) {
+            safeResult.candidateCounts[type] = count;
+          }
+        }
+      }
+      if (Array.isArray(result.serverTypes)) {
+        safeResult.serverTypes = result.serverTypes
+          .filter(type => ["stun", "stuns", "turn", "turns"].includes(type))
+          .slice(0, 8);
+      }
+      if (typeof result.preview === "string" &&
+          result.preview.length <= 200000 &&
+          /^data:image\/jpeg;base64,[a-z0-9+/=]+$/i.test(result.preview)) {
+        safeResult.preview = result.preview;
+      }
+      callback(safeResult);
+    };
+    ipcRenderer.on("bridgex:agent-diagnostics-test-result", listener);
+    return () => ipcRenderer.removeListener("bridgex:agent-diagnostics-test-result", listener);
   }
 });

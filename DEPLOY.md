@@ -99,3 +99,15 @@ After DNS propagates, configure `PUBLIC_BACKEND_URL` as
   available at the configured HTTPS URL.
 - [ ] Test WebRTC on the intended networks; configure TURN if direct connectivity
   is insufficient.
+
+## Host Agent diagnostics
+
+The Host Agent introduction window has independent screen-capture, local WebRTC
+loopback, and network/TURN diagnostics, plus **Open developer tools** and
+**Copy diagnostics**. The network test calls
+`/api/diagnostics/ice-servers`, which returns only sanitized ICE URLs and server
+types. It never returns TURN usernames or credentials, rejects untrusted origins,
+and is rate-limited. Because the standalone test intentionally withholds TURN
+credentials, it can confirm whether TURN is configured but cannot prove an
+authenticated relay works; validate relay connectivity through a host-approved
+session on the target network.

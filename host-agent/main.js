@@ -285,6 +285,19 @@ function recordAgentRtcDiagnostic(report) {
   if (typeof report.status === "string") {
     agentRtcStatusText = safeDiagnosticText(report.status);
   }
+  if ([
+    "capture_error", "ice_candidate_add_error", "ice_candidate_send_error",
+    "ice_configuration_error", "connection_timeout", "video_play_error",
+    "signaling_error", "webrtc_error", "selected_candidate_pair_error"
+  ].includes(report.rtcEvent)) {
+    const message = report.message || report.status;
+    if (typeof message === "string" && message) {
+      agentLastError = {
+        code: safeDiagnosticCode(report.errorName || report.rtcEvent),
+        message: safeDiagnosticText(message)
+      };
+    }
+  }
   logAgentDiagnostic(report.rtcEvent, details);
   publishAgentDiagnostics();
 }
@@ -706,6 +719,174 @@ ipcMain.on("bridgex:copy-agent-diagnostics", event => {
     return;
   }
   copyAgentDiagnostics();
+});
+
+function sendAgentDiagnosticTestResult(result) {
+  if (introWindow && !introWindow.isDestroyed() &&
+      !introWindow.webContents.isDestroyed()) {
+    introWindow.webContents.send("bridgex:agent-diagnostics-test-result", result);
+  }
+}
+
+function normalizeAgentDiagnosticTestResult(report) {
+  const testNames = new Set(["capture", "loopback", "network"]);
+  const states = new Set(["starting", "running", "passed", "failed", "stopped"]);
+  if (!report || !testNames.has(report.testName) || !states.has(report.state)) {
+    return null;
+  }
+  const result = {
+    testName: report.testName,
+    state: report.state,
+    status: safeDiagnosticText(report.status)
+  };
+  for (const key of ["displayName", "trackReadyState", "localIceState",
+    "remoteIceState", "localConnectionState", "remoteConnectionState"]) {
+    if (typeof report[key] === "string") {
+      result[key] = safeDiagnosticText(report[key]);
+    }
+  }
+  if (report.state === "failed") {
+    result.errorName = safeDiagnosticCode(report.errorName);
+    result.errorMessage = safeDiagnosticText(report.errorMessage);
+    agentLastError = {
+      code: result.errorName,
+      message: result.errorMessage
+    };
+  }
+  for (const key of ["displayCount", "width", "height", "frameCount"]) {
+    if (Number.isInteger(report[key]) && report[key] >= 0 && report[key] <= 100000) {
+      result[key] = report[key];
+    }
+  }
+  if (typeof report.turnConfigured === "boolean") {
+    result.turnConfigured = report.turnConfigured;
+  }
+  if (Array.isArray(report.serverTypes)) {
+    result.serverTypes = report.serverTypes.filter(value =>
+      ["stun", "stuns", "turn", "turns"].includes(value)
+    ).slice(0, 8);
+  }
+  if (report.candidateCounts && typeof report.candidateCounts === "object") {
+    result.candidateCounts = {};
+    for (const type of ["host", "srflx", "relay"]) {
+      const count = report.candidateCounts[type];
+      if (Number.isInteger(count) && count >= 0 && count <= 10000) {
+        result.candidateCounts[type] = count;
+      }
+    }
+  }
+  if (typeof report.preview === "string" &&
+      report.preview.length <= 200000 &&
+      /^data:image\/jpeg;base64,[a-z0-9+/=]+$/i.test(report.preview)) {
+    result.preview = report.preview;
+  }
+  return result;
+}
+
+function runAgentDiagnosticTest(testName) {
+  if (testName !== "stop" &&
+      !["capture", "loopback", "network"].includes(testName)) {
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createAgentRenderer();
+  }
+  const invoke = () => {
+    if (!mainWindow || mainWindow.isDestroyed() ||
+        mainWindow.webContents.isDestroyed()) {
+      return;
+    }
+    let origin = "";
+    try {
+      origin = new URL(mainWindow.webContents.getURL()).origin;
+    } catch {
+      origin = "";
+    }
+    if (origin !== HOST_ORIGIN) {
+      sendAgentDiagnosticTestResult({
+        testName: testName === "stop" ? "capture" : testName,
+        state: "failed",
+        status: "The trusted Host Agent window is unavailable.",
+        errorName: "UntrustedWindow",
+        errorMessage: "The trusted Host Agent window is unavailable."
+      });
+      return;
+    }
+    mainWindow.show();
+    mainWindow.focus();
+    const script = `typeof window.bridgeXRunAgentDiagnosticTest === "function"
+      ? window.bridgeXRunAgentDiagnosticTest(${JSON.stringify(testName)}, ${JSON.stringify(selectedDisplayId)})
+      : false`;
+    mainWindow.webContents.executeJavaScript(script, testName === "capture")
+      .then(started => {
+        if (started !== true) {
+          sendAgentDiagnosticTestResult({
+            testName: testName === "stop" ? "capture" : testName,
+            state: "failed",
+            status: "The Host Agent diagnostics are not ready. Reconnect the Agent and retry.",
+            errorName: "DiagnosticsUnavailable",
+            errorMessage: "The Host Agent diagnostics are not ready."
+          });
+        }
+      })
+      .catch(error => {
+        sendAgentDiagnosticTestResult({
+          testName: testName === "stop" ? "capture" : testName,
+          state: "failed",
+          status: "The Host Agent diagnostics could not start.",
+          errorName: error.name,
+          errorMessage: error.message
+        });
+      });
+  };
+  if (mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.once("did-finish-load", invoke);
+  } else {
+    invoke();
+  }
+}
+
+ipcMain.on("bridgex:agent-diagnostics-test", (event, testName) => {
+  if (!isTrustedIntroSender(event) ||
+      typeof testName !== "string" ||
+      !["capture", "loopback", "network", "stop"].includes(testName)) {
+    return;
+  }
+  runAgentDiagnosticTest(testName);
+});
+
+ipcMain.on("bridgex:agent-diagnostics-test-result", (event, report) => {
+  if (!isTrustedSender(event)) {
+    return;
+  }
+  const result = normalizeAgentDiagnosticTestResult(report);
+  if (!result) {
+    return;
+  }
+  if (result.state === "failed") {
+    logAgentDiagnostic(`diagnostic_${result.testName}_failed`, {
+      errorName: result.errorName,
+      message: result.errorMessage
+    });
+  } else if (["passed", "stopped"].includes(result.state)) {
+    logAgentDiagnostic(`diagnostic_${result.testName}_${result.state}`, {
+      status: result.status,
+      trackReadyState: result.trackReadyState,
+      width: result.width,
+      height: result.height,
+      displayCount: result.displayCount,
+      serverTypes: result.serverTypes,
+      turnConfigured: result.turnConfigured,
+      candidateCounts: result.candidateCounts,
+      localIceState: result.localIceState,
+      remoteIceState: result.remoteIceState,
+      localConnectionState: result.localConnectionState,
+      remoteConnectionState: result.remoteConnectionState,
+      frameCount: result.frameCount
+    });
+  }
+  sendAgentDiagnosticTestResult(result);
+  publishAgentDiagnostics();
 });
 
 ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
@@ -1795,9 +1976,9 @@ function createAgentRenderer() {
 function showAgentIntroWindow() {
   if (!introWindow || introWindow.isDestroyed()) {
     introWindow = new BrowserWindow({
-      width: 480,
-      height: 300,
-      resizable: false,
+      width: 620,
+      height: 820,
+      resizable: true,
       autoHideMenuBar: true,
       title: "BridgeX Host Agent",
       icon: path.join(__dirname, "assets", "bridgex.ico"),

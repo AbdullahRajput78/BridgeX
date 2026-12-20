@@ -47,6 +47,51 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
     }
     ipcRenderer.send("bridgex:agent-diagnostic", report);
   },
+  reportAgentTestResult(result) {
+    if (!result || !["capture", "loopback", "network"].includes(result.testName) ||
+        !["starting", "running", "passed", "failed", "stopped"].includes(result.state)) {
+      return;
+    }
+    const report = {
+      testName: result.testName,
+      state: result.state
+    };
+    for (const key of ["status", "displayName", "trackReadyState", "errorName",
+      "errorMessage", "localIceState", "remoteIceState",
+      "localConnectionState", "remoteConnectionState"]) {
+      if (typeof result[key] === "string") {
+        report[key] = result[key].replace(/[\r\n\t]/g, " ").slice(0, 180);
+      }
+    }
+    for (const key of ["displayCount", "width", "height", "frameCount"]) {
+      if (Number.isInteger(result[key]) && result[key] >= 0) {
+        report[key] = result[key];
+      }
+    }
+    if (typeof result.turnConfigured === "boolean") {
+      report.turnConfigured = result.turnConfigured;
+    }
+    if (result.candidateCounts && typeof result.candidateCounts === "object") {
+      report.candidateCounts = {};
+      for (const type of ["host", "srflx", "relay"]) {
+        const count = result.candidateCounts[type];
+        if (Number.isInteger(count) && count >= 0) {
+          report.candidateCounts[type] = count;
+        }
+      }
+    }
+    if (Array.isArray(result.serverTypes)) {
+      report.serverTypes = result.serverTypes.filter(value =>
+        ["stun", "stuns", "turn", "turns"].includes(value)
+      ).slice(0, 8);
+    }
+    if (typeof result.preview === "string" &&
+        result.preview.length <= 200000 &&
+        /^data:image\/jpeg;base64,[a-z0-9+/=]+$/i.test(result.preview)) {
+      report.preview = result.preview;
+    }
+    ipcRenderer.send("bridgex:agent-diagnostics-test-result", report);
+  },
   onCreateAgentSession(callback) {
     if (typeof callback !== "function") {
       return () => {};

@@ -188,6 +188,8 @@ const MAX_GEMINI_MESSAGES = 20;
 const MAX_GEMINI_USER_MESSAGE_LENGTH = 500;
 const MAX_GEMINI_ASSISTANT_MESSAGE_LENGTH = 2500;
 const MAX_RTC_RESTARTS_PER_MINUTE = 3;
+const MAX_ICE_DIAGNOSTIC_REQUESTS_PER_MINUTE = 10;
+const ICE_DIAGNOSTIC_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const TURN_URLS = (process.env.TURN_URLS || "")
   .split(",")
   .map(url => url.trim())
@@ -208,6 +210,7 @@ const sessionSummaries = new Map();
 const expiredCodes = new Map();
 const failedGuesses = new Map();
 const geminiRequestsByIp = new Map();
+const iceDiagnosticRequestsByIp = new Map();
 
 if (TURN_URLS.some(url => !/^turns?:/i.test(url))) {
   throw new Error("TURN_URLS entries must use the turn: or turns: scheme.");
@@ -255,6 +258,43 @@ function getRtcConfiguration() {
   };
 }
 
+function safeDiagnosticIceUrl(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const match = value.match(/^(stuns?|turns?):(.+)$/i);
+  if (!match) {
+    return null;
+  }
+  const scheme = match[1].toLowerCase();
+  const remainder = match[2];
+  const suffixIndex = remainder.search(/[/?#]/);
+  const authority = suffixIndex < 0 ? remainder : remainder.slice(0, suffixIndex);
+  const safeAuthority = authority.split("@").pop();
+  if (!safeAuthority || !/^[a-z0-9.:[\]-]+$/i.test(safeAuthority)) {
+    return null;
+  }
+  const suffix = suffixIndex < 0 ? "" : remainder.slice(suffixIndex);
+  const transport = suffix.match(/[?&]transport=(udp|tcp)(?:&|$)/i);
+  return `${scheme}:${safeAuthority}${transport ? `?transport=${transport[1].toLowerCase()}` : ""}`;
+}
+
+function getDiagnosticIceConfiguration() {
+  const iceServers = getIceServers().map(server => {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return {
+      urls: urls.map(safeDiagnosticIceUrl).filter(Boolean)
+    };
+  }).filter(server => server.urls.length > 0);
+  return {
+    iceServers,
+    serverTypes: [...new Set(iceServers.flatMap(server =>
+      server.urls.map(url => url.split(":")[0])
+    ))],
+    turnConfigured: TURN_URLS.length > 0
+  };
+}
+
 app.use(cors((request, callback) => {
   const origin = request.headers.origin;
   const allowed = isAllowedOrigin(origin, request);
@@ -291,6 +331,53 @@ app.get("/runtime-config.js", (_req, res) => {
 });
 
 app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
+
+app.get(
+  "/api/diagnostics/ice-servers",
+  requireTrustedDiagnosticOrigin,
+  (req, res, next) => {
+    const forwardedFor = req.headers["x-forwarded-for"];
+    const forwardedAddresses = typeof forwardedFor === "string"
+      ? forwardedFor.split(",").map(address => address.trim()).filter(Boolean)
+      : [];
+    const forwardedClientIp = forwardedAddresses[forwardedAddresses.length - 1];
+    const clientIp = forwardedClientIp && net.isIP(forwardedClientIp)
+      ? forwardedClientIp : req.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    if (iceDiagnosticRequestsByIp.size >= 10000) {
+      for (const [ip, item] of iceDiagnosticRequestsByIp) {
+        if (now - item.startedAt >= ICE_DIAGNOSTIC_RATE_LIMIT_WINDOW_MS) {
+          iceDiagnosticRequestsByIp.delete(ip);
+        }
+      }
+      if (!iceDiagnosticRequestsByIp.has(clientIp) &&
+          iceDiagnosticRequestsByIp.size >= 10000) {
+        res.set("Retry-After", "60");
+        res.locals.rejectionReason = "rate_limited";
+        return res.status(429).json({ error: "Diagnostic request limit reached." });
+      }
+    }
+    let entry = iceDiagnosticRequestsByIp.get(clientIp);
+    if (!entry || now - entry.startedAt >= ICE_DIAGNOSTIC_RATE_LIMIT_WINDOW_MS) {
+      entry = { startedAt: now, requests: 0 };
+      iceDiagnosticRequestsByIp.set(clientIp, entry);
+    }
+    if (entry.requests >= MAX_ICE_DIAGNOSTIC_REQUESTS_PER_MINUTE) {
+      const retryAfter = Math.max(1, Math.ceil(
+        (entry.startedAt + ICE_DIAGNOSTIC_RATE_LIMIT_WINDOW_MS - now) / 1000
+      ));
+      res.set("Retry-After", String(retryAfter));
+      res.locals.rejectionReason = "rate_limited";
+      return res.status(429).json({ error: "Diagnostic request limit reached." });
+    }
+    entry.requests += 1;
+    return next();
+  },
+  (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json(getDiagnosticIceConfiguration());
+  }
+);
 
 app.get("/api/host-agent/release", (_req, res) => {
   const localInstallerAvailable = fs.existsSync(HOST_AGENT_INSTALLER_PATH);
@@ -473,6 +560,30 @@ function readCookie(header, name) {
 function requireTrustedBrowserOrigin(req, res, next) {
   const origin = req.headers.origin;
   if (typeof origin !== "string" || !isAllowedOrigin(origin, req)) {
+    res.locals.rejectionReason = "origin_rejected";
+    return res.status(403).json({ error: "Untrusted request origin." });
+  }
+  return next();
+}
+
+function requireTrustedDiagnosticOrigin(req, res, next) {
+  const origin = req.headers.origin;
+  if (typeof origin === "string") {
+    if (origin === "null" || origin === "file://" || origin.includes("*") ||
+        !isAllowedOrigin(origin, req)) {
+      res.locals.rejectionReason = "origin_rejected";
+      return res.status(403).json({ error: "Untrusted request origin." });
+    }
+    return next();
+  }
+  const referer = req.headers.referer;
+  let refererOrigin = "";
+  try {
+    refererOrigin = new URL(referer).origin;
+  } catch {
+    refererOrigin = "";
+  }
+  if (!refererOrigin || !isAllowedOrigin(refererOrigin, req)) {
     res.locals.rejectionReason = "origin_rejected";
     return res.status(403).json({ error: "Untrusted request origin." });
   }

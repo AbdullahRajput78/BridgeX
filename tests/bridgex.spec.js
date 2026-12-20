@@ -13,6 +13,7 @@ test.beforeEach(async ({ browser }) => {
     window.__bridgeStates = [];
     window.__receivedControlInput = [];
     window.__receivedAnnotations = [];
+    window.__agentDiagnosticResults = [];
     window.__clearedHostAnnotations = 0;
     window.bridgeXHost = {
       setSessionState(state) {
@@ -33,6 +34,9 @@ test.beforeEach(async ({ browser }) => {
       },
       clearAnnotations() {
         window.__clearedHostAnnotations += 1;
+      },
+      reportAgentTestResult(result) {
+        window.__agentDiagnosticResults.push(result);
       }
     };
   });
@@ -47,6 +51,171 @@ test.afterEach(async () => {
   if (hostContext) {
     await hostContext.close();
   }
+});
+
+test("ICE diagnostics returns sanitized configuration and rejects untrusted origins", async ({ request }) => {
+  const trustedOrigin = "http://localhost:3000";
+  const response = await request.get("/api/diagnostics/ice-servers", {
+    headers: { Origin: trustedOrigin }
+  });
+  expect(response.ok()).toBeTruthy();
+  const config = await response.json();
+  expect(config.iceServers.length).toBeGreaterThan(0);
+  expect(config.serverTypes).toContain("stun");
+  expect(JSON.stringify(config).toLowerCase()).not.toContain("username");
+  expect(JSON.stringify(config).toLowerCase()).not.toContain("credential");
+  for (const origin of ["null", "file://", "*"]) {
+    const rejected = await request.get("/api/diagnostics/ice-servers", {
+      headers: { Origin: origin }
+    });
+    expect(rejected.status()).toBe(403);
+  }
+  const missingOrigin = await request.get("/api/diagnostics/ice-servers");
+  expect(missingOrigin.status()).toBe(403);
+
+});
+
+test("Agent capture and loopback diagnostics work without a session", async () => {
+  const context = await hostPage.context().browser().newContext();
+  guestContexts.push(context);
+  await context.addInitScript(() => {
+    window.__monitorInventory = {
+      selectedDisplayId: "display-1",
+      displays: [{
+        displayId: "display-1",
+        sourceId: "screen:1",
+        name: "Screen A",
+        type: "screen",
+        width: 320,
+        height: 180,
+        primary: true,
+        available: true
+      }]
+    };
+    window.__agentDiagnosticResults = [];
+    window.bridgeXHost = {
+      getDisplays: async () => window.__monitorInventory,
+      selectDisplay: async displayId => {
+        window.__monitorInventory.selectedDisplayId = displayId;
+        return window.__monitorInventory;
+      },
+      getCredentialProtectionStatus: async () => "ready",
+      onCredentialProtectionStatus() {},
+      onCredentialRegions() {},
+      onDisplaysChanged() {},
+      onCreateAgentSession() {},
+      onAgentAttach() {},
+      onViewOnly() {},
+      onForceEnd() {},
+      setSessionState() {},
+      reportAgentTestResult(result) {
+        window.__agentDiagnosticResults.push(result);
+      }
+    };
+  });
+  const diagnosticPage = await context.newPage();
+  await diagnosticPage.goto("/");
+  const bridgeCapabilities = await diagnosticPage.evaluate(() => ({
+    getDisplays: typeof window.bridgeXHost?.getDisplays,
+    selectDisplay: typeof window.bridgeXHost?.selectDisplay
+  }));
+  expect(bridgeCapabilities).toEqual({
+    getDisplays: "function",
+    selectDisplay: "function"
+  });
+  await diagnosticPage.evaluate(() => {
+    const captureButton = document.createElement("button");
+    captureButton.id = "run-capture-diagnostic";
+    captureButton.textContent = "Run capture diagnostic";
+    captureButton.addEventListener("click", () =>
+      window.bridgeXRunAgentDiagnosticTest("capture", "display-1"));
+    document.body.appendChild(captureButton);
+    const loopbackButton = document.createElement("button");
+    loopbackButton.id = "run-loopback-diagnostic";
+    loopbackButton.textContent = "Run loopback diagnostic";
+    loopbackButton.addEventListener("click", () =>
+      window.bridgeXRunAgentDiagnosticTest("loopback", "display-1"));
+    document.body.appendChild(loopbackButton);
+  });
+  await diagnosticPage.locator("#run-capture-diagnostic").click();
+  await expect.poll(() => diagnosticPage.evaluate(() =>
+    window.__agentDiagnosticResults.some(result =>
+      result.testName === "capture" &&
+      ["passed", "failed"].includes(result.state))
+  ), { timeout: 20000 }).toBeTruthy();
+  const captureResult = await diagnosticPage.evaluate(() =>
+    [...window.__agentDiagnosticResults].reverse().find(result =>
+      result.testName === "capture" &&
+      ["passed", "failed"].includes(result.state))
+  );
+  expect(captureResult.state, JSON.stringify(captureResult)).toBe("passed");
+  expect(captureResult.displayName).toBe("Screen A");
+  expect(captureResult.displayCount).toBe(1);
+  expect(captureResult.trackReadyState).toBe("live");
+  expect(captureResult.width).toBeGreaterThan(0);
+  expect(captureResult.height).toBeGreaterThan(0);
+
+  await diagnosticPage.locator("#run-loopback-diagnostic").click();
+  await expect.poll(() => diagnosticPage.evaluate(() =>
+    window.__agentDiagnosticResults.some(result =>
+      result.testName === "loopback" && result.state === "passed" &&
+      result.frameCount > 0)
+  ), { timeout: 20000 }).toBeTruthy();
+});
+
+test("Agent network diagnostics show candidate types without TURN credentials", async () => {
+  await hostPage.evaluate(() => {
+    window.__nativeRTCPeerConnection = window.RTCPeerConnection;
+    window.RTCPeerConnection = class {
+      constructor(configuration) {
+        window.__diagnosticIceConfiguration = configuration;
+        this.iceGatheringState = "new";
+        this.connectionState = "new";
+      }
+
+      createDataChannel() {}
+
+      async createOffer() {
+        return { type: "offer", sdp: "test" };
+      }
+
+      async setLocalDescription() {
+        this.iceGatheringState = "gathering";
+        setTimeout(() => {
+          for (const type of ["host", "srflx"]) {
+            this.onicecandidate({
+              candidate: { candidate: `candidate:1 1 udp 1 127.0.0.1 5000 typ ${type}` }
+            });
+          }
+          this.iceGatheringState = "complete";
+          this.onicecandidate({ candidate: null });
+        }, 0);
+      }
+
+      close() {
+        this.connectionState = "closed";
+      }
+    };
+  });
+  await hostPage.evaluate(() => window.bridgeXRunAgentDiagnosticTest("network"));
+  await expect.poll(() => hostPage.evaluate(() =>
+    window.__agentDiagnosticResults.some(result =>
+      result.testName === "network" &&
+      ["passed", "failed"].includes(result.state))
+  )).toBeTruthy();
+  const result = await hostPage.evaluate(() =>
+    [...window.__agentDiagnosticResults].reverse().find(item =>
+      item.testName === "network" &&
+      ["passed", "failed"].includes(item.state))
+  );
+  expect(result.state, JSON.stringify(result)).toBe("passed");
+  const configuration = await hostPage.evaluate(() =>
+    window.__diagnosticIceConfiguration
+  );
+  expect(result.serverTypes).toContain("stun");
+  expect(result.candidateCounts).toEqual({ host: 1, srflx: 1, relay: 0 });
+  expect(JSON.stringify(configuration).toLowerCase()).not.toContain("username");
+  expect(JSON.stringify(configuration).toLowerCase()).not.toContain("credential");
 });
 
 async function createSession(page = hostPage) {
@@ -419,6 +588,7 @@ test("approved guests receive only their assigned screen and can be reassigned l
   await expect.poll(() => videoColor(firstGuest), { timeout: 15000 }).toBe("blue");
 
   await hostPage.evaluate(() => {
+    window.__selectedMonitor = "display-1";
     window.__monitorInventory = {
       selectedDisplayId: "display-1",
       displays: window.__monitorInventory.displays.map(display =>
