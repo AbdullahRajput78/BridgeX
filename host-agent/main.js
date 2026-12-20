@@ -4,6 +4,7 @@ const { fileURLToPath } = require("node:url");
 const {
   app,
   BrowserWindow,
+  clipboard,
   desktopCapturer,
   globalShortcut,
   ipcMain,
@@ -138,6 +139,8 @@ let backendStatus = "disconnected";
 let backendSocketStatus = "disconnected";
 let agentPhase = "idle";
 let agentLastError = null;
+let agentRtcStatusText = "Waiting for guest";
+const recentAgentDiagnostics = [];
 let agentAttachReceivedAt = null;
 let agentSessionTimeoutTimer = null;
 let backendCheckTimer = null;
@@ -197,8 +200,107 @@ function publishAgentDiagnostics() {
     backendHealthStatus: backendStatus,
     phase: agentPhase,
     lastError: agentLastError,
+    rtcStatus: agentRtcStatusText,
     logPath: diagnosticsLogPath()
   });
+}
+
+function recordAgentRtcDiagnostic(report) {
+  const allowedRtcEvents = new Set([
+    "approve_received", "capture_start_requested", "capture_started",
+    "capture_error", "webrtc_offer_created", "offer_sent", "offer_received",
+    "answer_received", "webrtc_answer_created", "answer_sent",
+    "remote_description_set", "ice_candidate_local", "ice_candidate_remote_received",
+    "ice_candidate_remote_queued", "ice_candidate_remote_added",
+    "ice_candidate_add_error", "ice_candidate_send_error", "ice_gathering_state",
+    "ice_connection_state", "connection_state", "selected_candidate_pair",
+    "selected_candidate_pair_unavailable", "selected_candidate_pair_error",
+    "ice_servers_configured", "ice_configuration_error", "connection_timeout",
+    "ice_restart_requested", "ice_restart_accepted", "ice_restart_received",
+    "ice_restart_started", "ice_restart_error", "peer_connection_created",
+    "remote_track_received", "video_src_object_set", "video_playing",
+    "video_play_error", "signaling_error", "webrtc_error", "status_updated",
+    "offer_deferred", "offer_ignored"
+  ]);
+  if (!allowedRtcEvents.has(report.rtcEvent)) {
+    return;
+  }
+  const details = {};
+  for (const key of ["role", "state", "type", "errorName", "trackReadyState",
+    "iceTransportPolicy", "candidateType", "protocol", "localType",
+    "localProtocol", "remoteType", "remoteProtocol"]) {
+    if (typeof report[key] === "string" &&
+        report[key].length <= 48 &&
+        /^[a-z0-9_-]+$/i.test(report[key])) {
+      details[key] = report[key];
+    }
+  }
+  for (const key of ["displayId", "sourceId"]) {
+    if (typeof report[key] === "string" &&
+        /^[a-z0-9:_-]{1,120}$/i.test(report[key])) {
+      details[key] = report[key];
+    }
+  }
+  for (const key of ["displayName", "message", "status"]) {
+    if (typeof report[key] === "string") {
+      details[key] = safeDiagnosticText(report[key]);
+    }
+  }
+  if (Number.isInteger(report.displayCount) && report.displayCount >= 0 &&
+      report.displayCount <= 64) {
+    details.displayCount = report.displayCount;
+  }
+  if (Number.isInteger(report.elapsedMs) && report.elapsedMs >= 0 &&
+      report.elapsedMs <= 300000) {
+    details.elapsedMs = report.elapsedMs;
+  }
+  if (Array.isArray(report.serverTypes)) {
+    details.serverTypes = report.serverTypes.filter(value =>
+      ["stun", "turn", "turns"].includes(value)
+    ).slice(0, 8);
+  }
+  if (Array.isArray(report.serverUrls)) {
+    details.serverUrls = report.serverUrls.filter(value =>
+      typeof value === "string" &&
+      /^(?:stun|stuns|turn|turns):[a-z0-9.:-]{1,253}$/i.test(value)
+    ).slice(0, 8);
+  }
+  if (Array.isArray(report.candidateTypes)) {
+    details.candidateTypes = report.candidateTypes.filter(value =>
+      ["host", "srflx", "relay", "prflx"].includes(value)
+    ).slice(0, 4);
+  }
+  if (typeof report.complete === "boolean") {
+    details.complete = report.complete;
+  }
+  const entry = {
+    timestamp: new Date().toISOString(),
+    event: report.rtcEvent,
+    ...details
+  };
+  recentAgentDiagnostics.push(entry);
+  if (recentAgentDiagnostics.length > 30) {
+    recentAgentDiagnostics.shift();
+  }
+  if (typeof report.status === "string") {
+    agentRtcStatusText = safeDiagnosticText(report.status);
+  }
+  logAgentDiagnostic(report.rtcEvent, details);
+  publishAgentDiagnostics();
+}
+
+function copyAgentDiagnostics() {
+  clipboard.writeText(JSON.stringify({
+    version: HOST_AGENT_VERSION,
+    backendUrl: HOST_URL,
+    phase: agentPhase,
+    socketStatus: backendSocketStatus,
+    healthStatus: backendStatus,
+    rtcStatus: agentRtcStatusText,
+    lastError: agentLastError,
+    logPath: diagnosticsLogPath(),
+    recentEvents: recentAgentDiagnostics
+  }, null, 2));
 }
 
 function logAgentDiagnostic(event, details = {}) {
@@ -589,6 +691,23 @@ ipcMain.on("bridgex:create-agent-session", event => {
   openFallbackSessionWindow();
 });
 
+ipcMain.on("bridgex:agent-open-devtools", event => {
+  if (!isTrustedIntroSender(event)) {
+    return;
+  }
+  if (mainWindow && !mainWindow.isDestroyed() &&
+      !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.openDevTools({ mode: "detach" });
+  }
+});
+
+ipcMain.on("bridgex:copy-agent-diagnostics", event => {
+  if (!isTrustedIntroSender(event)) {
+    return;
+  }
+  copyAgentDiagnostics();
+});
+
 ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
   if (!isTrustedSender(event) || !report || typeof report.event !== "string") {
     return;
@@ -596,9 +715,13 @@ ipcMain.on("bridgex:agent-diagnostic", (event, report) => {
   const allowedEvents = new Set([
     "session_create_requested", "socket_connect_attempt", "socket_connected",
     "socket_connect_error", "session_created", "session_failed",
-    "socket_disconnected"
+    "socket_disconnected", "webrtc_diagnostic"
   ]);
   if (!allowedEvents.has(report.event)) {
+    return;
+  }
+  if (report.event === "webrtc_diagnostic") {
+    recordAgentRtcDiagnostic(report);
     return;
   }
 

@@ -12,7 +12,8 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
       "socket_connect_error",
       "session_created",
       "session_failed",
-      "socket_disconnected"
+      "socket_disconnected",
+      "webrtc_diagnostic"
     ];
     if (!allowedEvents.includes(event)) {
       return;
@@ -20,16 +21,29 @@ contextBridge.exposeInMainWorld("bridgeXHost", {
     const report = { event };
     for (const key of [
       "code", "message", "description", "context", "transport", "stage",
-      "url", "errorName", "errorMessage", "errorCause"
+      "url", "errorName", "errorMessage", "errorCause", "rtcEvent",
+      "role", "state", "type", "trackReadyState", "iceTransportPolicy",
+      "candidateType", "protocol", "localType", "localProtocol",
+      "remoteType", "remoteProtocol", "displayId", "sourceId",
+      "displayName", "status"
     ]) {
       if (typeof details[key] === "string") {
         report[key] = details[key].replace(/[\r\n\t]/g, " ").slice(0, 180);
       }
     }
-    for (const key of ["httpStatus", "durationMs"]) {
+    for (const key of ["httpStatus", "durationMs", "elapsedMs", "displayCount"]) {
       if (Number.isInteger(details[key]) && details[key] >= 0) {
         report[key] = details[key];
       }
+    }
+    for (const key of ["serverTypes", "candidateTypes", "serverUrls"]) {
+      if (Array.isArray(details[key])) {
+        report[key] = details[key].filter(value => typeof value === "string")
+          .slice(0, 8).map(value => value.slice(0, 24));
+      }
+    }
+    if (typeof details.complete === "boolean") {
+      report.complete = details.complete;
     }
     ipcRenderer.send("bridgex:agent-diagnostic", report);
   },

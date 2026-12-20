@@ -986,6 +986,14 @@ input:focus-visible {
   font-size: 13px;
 }
 
+.screen-retry {
+  position: absolute;
+  z-index: 4;
+  top: calc(50% + 42px);
+  left: 50%;
+  transform: translateX(-50%);
+}
+
 .screen-view.session-paused #remote-screen {
   visibility: hidden;
 }

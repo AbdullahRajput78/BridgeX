@@ -8,6 +8,12 @@ contextBridge.exposeInMainWorld("bridgeXAgent", {
   createSession() {
     ipcRenderer.send("bridgex:create-agent-session");
   },
+  openDevTools() {
+    ipcRenderer.send("bridgex:agent-open-devtools");
+  },
+  copyDiagnostics() {
+    ipcRenderer.send("bridgex:copy-agent-diagnostics");
+  },
   onDiagnostics(callback) {
     if (typeof callback !== "function") {
       return () => {};
@@ -18,6 +24,7 @@ contextBridge.exposeInMainWorld("bridgeXAgent", {
           !phases.has(state.phase) ||
           !["connected", "disconnected"].includes(state.backendStatus) ||
           !["connected", "disconnected"].includes(state.backendHealthStatus) ||
+          typeof state.rtcStatus !== "string" ||
           typeof state.logPath !== "string") {
         return;
       }
@@ -33,6 +40,7 @@ contextBridge.exposeInMainWorld("bridgeXAgent", {
         backendStatus: state.backendStatus,
         backendHealthStatus: state.backendHealthStatus,
         phase: state.phase,
+        rtcStatus: state.rtcStatus.slice(0, 180),
         lastError,
         logPath: state.logPath.slice(0, 400)
       });

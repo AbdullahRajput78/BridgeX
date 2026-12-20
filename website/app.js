@@ -16,7 +16,7 @@ const HOST_AGENT_REQUIRED_CAPABILITIES = [
   "multi-display",
   "session-handoff"
 ];
-const HOST_AGENT_MINIMUM_VERSION = "1.2.4";
+const HOST_AGENT_MINIMUM_VERSION = "1.2.5";
 const HOST_AGENT_POLL_INTERVAL_MS = 2500;
 const HOST_SESSION_START_TIMEOUT_MS = 30000;
 const GUEST_PERMISSION_MODES = [
@@ -50,9 +50,16 @@ let displayCaptureQueue = Promise.resolve();
 let displayCaptureGeneration = 0;
 let remoteScreenStream = null;
 let pendingIceCandidates = [];
+let pendingRemoteOffer = null;
 let rtcDisconnectTimer = null;
-let rtcIceServers = [{ urls: "stun:stun.l.google.com:19302" }];
-let rtcConnectionStatus = "Connecting";
+let rtcIceServers = null;
+let rtcIceTransportPolicy = null;
+let rtcConnectionStatus = "Waiting for guest";
+let rtcDiagnosticStartedAt = null;
+const rtcCandidateTypesSeen = new Set();
+const rtcCandidateTypesByConnection = new WeakMap();
+const rtcConnectionTimeouts = new Map();
+const loggedSelectedCandidatePairs = new WeakSet();
 let screenSharingAvailable = false;
 let pendingRemoteMove = null;
 let remoteMoveFrame = null;
@@ -150,11 +157,16 @@ function saveSession(session) {
 }
 
 function rtcStatusClass(status) {
-  return status === "Connected" ? "is-connected"
-    : status === "Disconnected" ? "is-ended" : "";
+  return status === "Connected" || status.startsWith("Sharing display ")
+    ? "is-connected"
+    : status === "Disconnected" || status.startsWith("Could not establish")
+      ? "is-ended" : "";
 }
 
 function updateRtcStatus(status) {
+  if (rtcConnectionStatus !== status) {
+    logRtcDiagnostic("status_updated", { status });
+  }
   rtcConnectionStatus = status;
   document.querySelectorAll(".rtc-status").forEach(element => {
     element.textContent = status;
@@ -211,6 +223,92 @@ function reportHostAgentDiagnostic(event, details) {
       typeof window.bridgeXHost.reportAgentDiagnostic === "function") {
     window.bridgeXHost.reportAgentDiagnostic(event, details);
   }
+}
+
+function logRtcDiagnostic(event, details = {}) {
+  const record = {
+    elapsedMs: rtcDiagnosticStartedAt === null
+      ? null : Math.max(0, Math.round(performance.now() - rtcDiagnosticStartedAt)),
+    ...details
+  };
+  console.info("[WebRTC diagnostics]", event, record);
+  reportHostAgentDiagnostic("webrtc_diagnostic", { rtcEvent: event, ...record });
+}
+
+function rtcCandidateDetails(candidate, connection = null) {
+  const text = typeof candidate === "string" ? candidate : "";
+  const candidateType = text.match(/\btyp\s+([a-z0-9]+)/i)?.[1]?.toLowerCase() || "unknown";
+  const protocol = text.match(/^candidate:\S+\s+\d+\s+([a-z0-9]+)/i)?.[1]?.toLowerCase() || "unknown";
+  if (["host", "srflx", "relay", "prflx"].includes(candidateType)) {
+    if (connection) {
+      if (!rtcCandidateTypesByConnection.has(connection)) {
+        rtcCandidateTypesByConnection.set(connection, new Set());
+      }
+      rtcCandidateTypesByConnection.get(connection).add(candidateType);
+    } else {
+      rtcCandidateTypesSeen.add(candidateType);
+    }
+  }
+  return { candidateType, protocol };
+}
+
+function safeRtcServerUrls(servers) {
+  return servers.flatMap(server => {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return urls.filter(url => typeof url === "string").map(url => {
+      const match = /^(stuns?|turns?):(?:\/\/)?([^/?#]+)/i.exec(url);
+      if (!match) {
+        return "invalid";
+      }
+      const endpoint = match[2].split("@").pop();
+      return `${match[1].toLowerCase()}:${endpoint}`;
+    });
+  }).slice(0, 8);
+}
+
+function rtcTimeoutMessage(connection = null) {
+  const types = [...(connection
+    ? rtcCandidateTypesByConnection.get(connection) || []
+    : rtcCandidateTypesSeen)].sort();
+  return `Could not establish a direct connection. A TURN relay is probably required. Candidate types seen: ${types.length ? types.join(", ") : "none"}.`;
+}
+
+function clearRtcConnectionTimeout(connection) {
+  const timer = rtcConnectionTimeouts.get(connection);
+  if (timer) {
+    clearTimeout(timer);
+    rtcConnectionTimeouts.delete(connection);
+  }
+}
+
+function startRtcConnectionTimeout(connection, role, displayName = "") {
+  clearRtcConnectionTimeout(connection);
+  const timer = setTimeout(() => {
+    rtcConnectionTimeouts.delete(connection);
+    if (connection.connectionState === "connected" ||
+        connection.iceConnectionState === "connected" ||
+        connection.iceConnectionState === "completed") {
+      return;
+    }
+    const message = rtcTimeoutMessage(connection);
+    logRtcDiagnostic("connection_timeout", {
+      role,
+      connectionState: connection.connectionState,
+      iceConnectionState: connection.iceConnectionState,
+      candidateTypes: [...(rtcCandidateTypesByConnection.get(connection) || [])].sort()
+    });
+    updateRtcStatus(message);
+    if (role === "remote") {
+      showScreenMessage(message, true);
+    } else {
+      reportHostAgentDiagnostic("webrtc_diagnostic", {
+        rtcEvent: "connection_timeout",
+        status: message,
+        displayName
+      });
+    }
+  }, 25000);
+  rtcConnectionTimeouts.set(connection, timer);
 }
 
 function waitForAgentVisibility(signal) {
@@ -599,6 +697,7 @@ function cleanupPeerConnection() {
   if (peerConnection) {
     const connection = peerConnection;
     peerConnection = null;
+    clearRtcConnectionTimeout(connection);
     updateHostAgentState();
     connection.onicecandidate = null;
     connection.ontrack = null;
@@ -624,6 +723,9 @@ function cleanupPeerConnection() {
   }
   remoteScreenStream = null;
   pendingIceCandidates = [];
+  pendingRemoteOffer = null;
+  rtcIceServers = null;
+  rtcIceTransportPolicy = null;
   const video = document.querySelector("#remote-screen");
   if (video) {
     video.srcObject = null;
@@ -648,6 +750,12 @@ function attachRemoteVideo() {
       resizeAnnotationCanvas(video);
     };
     video.onplaying = () => {
+      logRtcDiagnostic("video_playing", {
+        muted: video.muted,
+        readyState: video.readyState,
+        width: video.videoWidth,
+        height: video.videoHeight
+      });
       const message = document.querySelector("#screen-message");
       if (message) {
         message.hidden = true;
@@ -661,10 +769,19 @@ function attachRemoteVideo() {
     };
     if (video.srcObject !== remoteScreenStream) {
       video.srcObject = remoteScreenStream;
+      logRtcDiagnostic("video_src_object_set", {
+        trackCount: remoteScreenStream.getTracks().length,
+        muted: video.muted,
+        autoplay: video.autoplay
+      });
     }
     console.log("[WebRTC] remote video dimensions", video.videoWidth, video.videoHeight);
     video.play().catch(error => {
       console.log("[WebRTC] remote video playback failed", error);
+      logRtcDiagnostic("video_play_error", {
+        errorName: error.name,
+        message: error.message
+      });
       showScreenMessage("Click the video to start the shared screen.");
     });
   }
@@ -1107,11 +1224,15 @@ function resizeAnnotationCanvas(video) {
   }
 }
 
-function showScreenMessage(message) {
+function showScreenMessage(message, canRetry = false) {
   const element = document.querySelector("#screen-message");
   if (element) {
     element.textContent = message;
     element.hidden = false;
+  }
+  const retryButton = document.querySelector('[data-action="retry-webrtc"]');
+  if (retryButton) {
+    retryButton.hidden = !canRetry;
   }
 }
 
@@ -1127,6 +1248,11 @@ function handleRemoteTrack(track, role) {
   if (!remoteScreenStream.getTracks().some(existingTrack => existingTrack.id === track.id)) {
     remoteScreenStream.addTrack(track);
   }
+  logRtcDiagnostic("remote_track_received", {
+    role,
+    kind: track.kind,
+    readyState: track.readyState
+  });
   track.addEventListener("unmute", attachRemoteVideo, { once: true });
   attachRemoteVideo();
 }
@@ -1157,27 +1283,85 @@ function sendSocketSignal(socket, eventName, payload) {
   });
 }
 
+async function logSelectedCandidatePair(connection, role) {
+  if (loggedSelectedCandidatePairs.has(connection)) {
+    return;
+  }
+  try {
+    const stats = await connection.getStats();
+    const pair = [...stats.values()].find(stat =>
+      stat.type === "candidate-pair" &&
+      (stat.selected === true || stat.nominated === true && stat.state === "succeeded")
+    );
+    if (!pair) {
+      logRtcDiagnostic("selected_candidate_pair_unavailable", { role });
+      return;
+    }
+    loggedSelectedCandidatePairs.add(connection);
+    const local = stats.get(pair.localCandidateId);
+    const remote = stats.get(pair.remoteCandidateId);
+    logRtcDiagnostic("selected_candidate_pair", {
+      role,
+      localType: local && local.candidateType || "unknown",
+      localProtocol: local && local.protocol || "unknown",
+      remoteType: remote && remote.candidateType || "unknown",
+      remoteProtocol: remote && remote.protocol || "unknown"
+    });
+  } catch (error) {
+    logRtcDiagnostic("selected_candidate_pair_error", {
+      role,
+      errorName: error.name,
+      message: error.message
+    });
+  }
+}
+
 function createPeerConnection(role) {
   if (peerConnection) {
     return peerConnection;
   }
+  if (!Array.isArray(rtcIceServers) || rtcIceServers.length === 0 ||
+      !["all", "relay"].includes(rtcIceTransportPolicy)) {
+    throw new Error("The backend did not provide a valid WebRTC configuration.");
+  }
 
   const connection = new RTCPeerConnection({
-    iceServers: rtcIceServers
+    iceServers: rtcIceServers,
+    iceTransportPolicy: rtcIceTransportPolicy
   });
   peerConnection = connection;
   pendingIceCandidates = [];
-  updateRtcStatus("Connecting");
+  logRtcDiagnostic("peer_connection_created", {
+    role,
+    serverTypes: [...new Set(rtcIceServers.flatMap(server => {
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+      return urls.filter(url => typeof url === "string")
+        .map(url => url.split(":")[0].toLowerCase());
+    }))],
+    serverUrls: safeRtcServerUrls(rtcIceServers),
+    iceTransportPolicy: rtcIceTransportPolicy
+  });
+  updateRtcStatus("Negotiating");
 
   connection.onicecandidate = event => {
     if (sessionSocketRole !== role || !sessionSocket) {
       return;
     }
     const candidate = event.candidate ? event.candidate.toJSON() : { candidate: null };
-    console.log("[WebRTC]", role, "local ICE candidate",
-      candidate.candidate ? candidate.candidate.match(/\btyp\s+(\w+)/)?.[1] || "unknown" : "complete");
+    const details = rtcCandidateDetails(candidate.candidate, connection);
+    logRtcDiagnostic("ice_candidate_local", {
+      role,
+      ...details,
+      complete: candidate.candidate === null
+    });
     sendSocketSignal(sessionSocket, "rtc:ice-candidate", candidate)
-      .catch(error => setFormError("session", error.message));
+      .catch(error => {
+        logRtcDiagnostic("ice_candidate_send_error", {
+          role,
+          message: error.message
+        });
+        setFormError("session", error.message);
+      });
   };
 
   connection.ontrack = event => {
@@ -1201,21 +1385,53 @@ function createPeerConnection(role) {
   };
 
   connection.oniceconnectionstatechange = () => {
-    console.log("[WebRTC]", role, "iceConnectionState", connection.iceConnectionState);
+    logRtcDiagnostic("ice_connection_state", {
+      role,
+      state: connection.iceConnectionState
+    });
+    if (connection.iceConnectionState === "checking") {
+      updateRtcStatus("Connecting (ICE: checking)");
+    } else if (connection.iceConnectionState === "connected" ||
+        connection.iceConnectionState === "completed") {
+      clearRtcConnectionTimeout(connection);
+      updateRtcStatus("Connected");
+      logSelectedCandidatePair(connection, role);
+    } else if (connection.iceConnectionState === "failed") {
+      clearRtcConnectionTimeout(connection);
+      const message = rtcTimeoutMessage(connection);
+      updateRtcStatus(message);
+      if (role === "remote") {
+        showScreenMessage(message, true);
+      }
+    }
+  };
+
+  connection.onicegatheringstatechange = () => {
+    logRtcDiagnostic("ice_gathering_state", {
+      role,
+      state: connection.iceGatheringState
+    });
   };
 
   connection.onconnectionstatechange = () => {
-    console.log("[WebRTC]", role, "connectionState", connection.connectionState);
+    logRtcDiagnostic("connection_state", {
+      role,
+      state: connection.connectionState
+    });
     if (peerConnection !== connection) {
       return;
     }
     clearTimeout(rtcDisconnectTimer);
     if (connection.connectionState === "connected") {
+      clearRtcConnectionTimeout(connection);
       updateRtcStatus("Connected");
     } else if (connection.connectionState === "failed" || connection.connectionState === "closed") {
-      updateRtcStatus("Disconnected");
+      clearRtcConnectionTimeout(connection);
+      const message = connection.connectionState === "failed"
+        ? rtcTimeoutMessage(connection) : "Disconnected";
+      updateRtcStatus(message);
       if (role === "remote") {
-        showScreenMessage("WebRTC could not establish a connection. Check the network or configure a TURN server.");
+        showScreenMessage(message, connection.connectionState === "failed");
       }
     } else if (connection.connectionState === "disconnected") {
       rtcDisconnectTimer = setTimeout(() => {
@@ -1233,6 +1449,30 @@ function createPeerConnection(role) {
   return connection;
 }
 
+function replaceRemotePeerConnection() {
+  if (peerConnection) {
+    const previous = peerConnection;
+    clearRtcConnectionTimeout(previous);
+    previous.onicecandidate = null;
+    previous.ontrack = null;
+    previous.onconnectionstatechange = null;
+    previous.oniceconnectionstatechange = null;
+    previous.onicegatheringstatechange = null;
+    previous.close();
+    peerConnection = null;
+  }
+  pendingIceCandidates = [];
+  if (remoteScreenStream) {
+    remoteScreenStream.getTracks().forEach(track => track.stop());
+  }
+  remoteScreenStream = new MediaStream();
+  const video = document.querySelector("#remote-screen");
+  if (video) {
+    video.srcObject = remoteScreenStream;
+  }
+  return createPeerConnection("remote");
+}
+
 function updateHostConnectionStatus() {
   const session = readSession();
   const states = [...hostPeerConnections.values()].map(record =>
@@ -1240,15 +1480,27 @@ function updateHostConnectionStatus() {
   );
   const externalStates = [...hostAgentPeerStates.values()];
   const peerStates = hostAgentExternalSession ? externalStates : states;
-  const status = peerStates.includes("connected") ? "Connected"
+  const connectedParticipant = session && (session.participants || []).find(participant =>
+    participant.status === "approved" &&
+    (hostAgentExternalSession
+      ? hostAgentPeerStates.get(participant.participantId) === "connected"
+      : hostPeerConnections.get(participant.participantId)?.connection.connectionState === "connected")
+  );
+  const connectedDisplay = connectedParticipant && getHostDisplayInventory()?.displays.find(display =>
+    display.displayId === connectedParticipant.assignedDisplayId
+  );
+  const status = connectedParticipant
+    ? `Sharing display ${connectedDisplay && connectedDisplay.name || "selected display"}`
+    : peerStates.includes("connected") ? "Connected"
     : peerStates.some(state => ["new", "connecting"].includes(state))
       ? "Connecting"
       : session && Array.isArray(session.participants) &&
+          session.participants.some(participant => participant.status === "pending")
+        ? "Waiting for guest"
+      : session && Array.isArray(session.participants) &&
           session.participants.some(participant => participant.status === "approved")
         ? "Disconnected"
-        : session && Array.isArray(session.participants) &&
-            session.participants.some(participant => participant.status === "pending")
-          ? "Pending" : "Waiting for connection";
+        : "Waiting for guest";
   updateRtcStatus(status);
   if (session && Array.isArray(session.participants)) {
     for (const participant of session.participants) {
@@ -1274,11 +1526,12 @@ function updateHostConnectionStatus() {
   }
 }
 
-function closeHostPeerConnection(participantId) {
+function closeHostPeerConnection(participantId, preserveDisplayStream = false) {
   const record = hostPeerConnections.get(participantId);
   if (!record) {
     return;
   }
+  clearRtcConnectionTimeout(record.connection);
   if (hostAgentBridgeMode && sessionSocket && sessionSocket.connected) {
     sessionSocket.emit("agent:peer-state", {
       participantId,
@@ -1290,7 +1543,9 @@ function closeHostPeerConnection(participantId) {
   record.connection.onicecandidate = null;
   record.connection.onconnectionstatechange = null;
   record.connection.close();
-  releaseUnusedHostDisplayStream(record.displayId);
+  if (!preserveDisplayStream) {
+    releaseUnusedHostDisplayStream(record.displayId);
+  }
   updateHostAgentState();
   updateHostConnectionStatus();
 }
@@ -1528,7 +1783,14 @@ function createHostPeerConnection(participantId, displayId, stream) {
   if (existing) {
     return existing;
   }
-  const connection = new RTCPeerConnection({ iceServers: rtcIceServers });
+  if (!Array.isArray(rtcIceServers) || rtcIceServers.length === 0 ||
+      !["all", "relay"].includes(rtcIceTransportPolicy)) {
+    throw new Error("The backend did not provide a valid WebRTC configuration.");
+  }
+  const connection = new RTCPeerConnection({
+    iceServers: rtcIceServers,
+    iceTransportPolicy: rtcIceTransportPolicy
+  });
   const record = {
     connection,
     displayId,
@@ -1552,14 +1814,61 @@ function createHostPeerConnection(participantId, displayId, stream) {
       return;
     }
     const candidate = event.candidate ? event.candidate.toJSON() : { candidate: null };
+    const candidateDetails = rtcCandidateDetails(candidate.candidate, connection);
+    logRtcDiagnostic("ice_candidate_local", {
+      role: "host",
+      ...candidateDetails,
+      complete: candidate.candidate === null
+    });
     sendSocketSignal(sessionSocket, "rtc:ice-candidate", {
       ...candidate,
       participantId,
       displayId: record.displayId
-    }).catch(error => setFormError("session", error.message));
+    }).catch(error => {
+      logRtcDiagnostic("ice_candidate_send_error", {
+        role: "host",
+        message: error.message
+      });
+      setFormError("session", error.message);
+    });
+  };
+  connection.oniceconnectionstatechange = () => {
+    logRtcDiagnostic("ice_connection_state", {
+      role: "host",
+      state: connection.iceConnectionState
+    });
+    if (connection.iceConnectionState === "checking") {
+      updateRtcStatus("Connecting (ICE: checking)");
+    } else if (connection.iceConnectionState === "connected" ||
+        connection.iceConnectionState === "completed") {
+      clearRtcConnectionTimeout(connection);
+      const displayName = getHostDisplayInventory()?.displays.find(display =>
+        display.displayId === record.displayId
+      )?.name || "selected display";
+      updateRtcStatus(`Sharing display ${displayName}`);
+      logSelectedCandidatePair(connection, "host");
+    } else if (connection.iceConnectionState === "failed") {
+      clearRtcConnectionTimeout(connection);
+      updateRtcStatus(rtcTimeoutMessage(connection));
+    }
+  };
+  connection.onicegatheringstatechange = () => {
+    logRtcDiagnostic("ice_gathering_state", {
+      role: "host",
+      state: connection.iceGatheringState
+    });
   };
   connection.onconnectionstatechange = () => {
     if (hostPeerConnections.get(participantId) === record) {
+      logRtcDiagnostic("connection_state", {
+        role: "host",
+        state: connection.connectionState
+      });
+      if (connection.connectionState === "connected") {
+        clearRtcConnectionTimeout(connection);
+      } else if (["failed", "closed"].includes(connection.connectionState)) {
+        clearRtcConnectionTimeout(connection);
+      }
       if (hostAgentBridgeMode && sessionSocket && sessionSocket.connected) {
         sessionSocket.emit("agent:peer-state", {
           participantId,
@@ -1574,6 +1883,16 @@ function createHostPeerConnection(participantId, displayId, stream) {
       }
     }
   };
+  logRtcDiagnostic("peer_connection_created", {
+    role: "host",
+    serverTypes: [...new Set(rtcIceServers.flatMap(server => {
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+      return urls.filter(url => typeof url === "string")
+        .map(url => url.split(":")[0].toLowerCase());
+    }))],
+    serverUrls: safeRtcServerUrls(rtcIceServers),
+    iceTransportPolicy: rtcIceTransportPolicy
+  });
   updateHostConnectionStatus();
   render();
   return record;
@@ -1671,6 +1990,11 @@ function captureHostDisplay(displayId) {
       throw new Error("Automatic Credential Protection supports full-display capture only. Select a monitor instead of an application window.");
     }
 
+    logRtcDiagnostic("capture_start_requested", {
+      displayId,
+      displayCount: getHostDisplayInventory()?.displays.length || 0
+    });
+    updateRtcStatus("Starting screen capture");
     const sourceStream = await navigator.mediaDevices.getDisplayMedia({
       video: { cursor: "never" },
       audio: false
@@ -1704,7 +2028,20 @@ function captureHostDisplay(displayId) {
       stopCredentialCapture(displayId);
       throw new Error("The session ended before monitor capture could start.");
     }
+    logRtcDiagnostic("capture_started", {
+      displayId,
+      sourceId: assignedDisplay.sourceId || displayId,
+      displayCount: getHostDisplayInventory()?.displays.length || 0,
+      trackReadyState: stream.getVideoTracks()[0]?.readyState || "missing"
+    });
     return stream;
+  }).catch(error => {
+    logRtcDiagnostic("capture_error", {
+      displayId,
+      errorName: error.name,
+      message: error.message
+    });
+    throw error;
   });
   displayCaptureQueue = capture.then(() => undefined, () => undefined);
   pendingDisplayCaptures.set(displayId, capture);
@@ -1742,6 +2079,10 @@ async function startHostScreenShare(button, stream, participantId, displayId, pe
       permission
     });
     approved = true;
+    rtcDiagnosticStartedAt = performance.now();
+    rtcCandidateTypesSeen.clear();
+    logRtcDiagnostic("approve_received", { role: "host" });
+    updateRtcStatus("Approved");
     const record = createHostPeerConnection(participantId, displayId, stream);
     const connection = record.connection;
     const videoTrack = stream.getVideoTracks()[0];
@@ -1786,16 +2127,25 @@ async function startHostScreenShare(button, stream, participantId, displayId, pe
       socket.emit("host:cursor-mode", { cursorIncluded });
     }
     const offer = await connection.createOffer();
+    logRtcDiagnostic("webrtc_offer_created", { role: "host" });
     await connection.setLocalDescription(offer);
     await sendSocketSignal(socket, "rtc:offer", {
       ...connection.localDescription.toJSON(),
       participantId,
       displayId
     });
+    logRtcDiagnostic("offer_sent", { role: "host" });
+    startRtcConnectionTimeout(connection, "host");
   } catch (error) {
     closeHostPeerConnection(participantId);
     releaseUnusedHostDisplayStream(displayId);
     const errorMessage = formatError(error);
+    logRtcDiagnostic("webrtc_error", {
+      role: "host",
+      errorName: error.name,
+      message: errorMessage
+    });
+    updateRtcStatus(`Could not start screen sharing: ${errorMessage}`);
     console.error("[WebRTC] could not start screen sharing for this guest:", error);
     if (approved && sessionSocket && sessionSocket.connected) {
       const socket = sessionSocket;
@@ -1834,6 +2184,13 @@ function syncAgentScreenSharing(participants) {
       if (hostPeerConnections.has(participant.participantId)) {
         continue;
       }
+      rtcDiagnosticStartedAt = performance.now();
+      rtcCandidateTypesSeen.clear();
+      logRtcDiagnostic("approve_received", {
+        role: "host",
+        displayId: participant.assignedDisplayId
+      });
+      updateRtcStatus("Approved");
       const source = getHostDisplayInventory()?.displays.find(display =>
         display.displayId === participant.assignedDisplayId && display.available
       );
@@ -1874,30 +2231,163 @@ function syncAgentScreenSharing(participants) {
         console.warn("[Agent bridge] Could not apply low-latency video settings:", error);
       }
       const offer = await record.connection.createOffer();
+      logRtcDiagnostic("webrtc_offer_created", { role: "host" });
       await record.connection.setLocalDescription(offer);
       await sendSocketSignal(sessionSocket, "rtc:offer", {
         ...record.connection.localDescription.toJSON(),
         participantId: participant.participantId,
         displayId: participant.assignedDisplayId
       });
+      logRtcDiagnostic("offer_sent", { role: "host" });
+      startRtcConnectionTimeout(record.connection, "host", source.name);
     }
   });
   agentShareSyncPromise = task.catch(error => {
+    logRtcDiagnostic("webrtc_error", {
+      role: "host",
+      errorName: error.name,
+      message: error.message
+    });
+    updateRtcStatus(`Could not start screen sharing: ${error.message}`);
     console.error("[Agent bridge] Could not share an approved display:", error);
   });
   return task;
 }
 
+async function restartHostPeerConnection(request) {
+  const session = readSession();
+  const participant = session && session.participants?.find(item =>
+    item.participantId === request.participantId &&
+    item.status === "approved" &&
+    item.assignedDisplayId === request.displayId
+  );
+  if (!session || session.role !== "host" || !participant ||
+      !sessionSocket || !sessionSocket.connected) {
+    return;
+  }
+  try {
+    logRtcDiagnostic("ice_restart_started", { role: "host" });
+    updateRtcStatus("Negotiating");
+    const stream = await captureHostDisplay(request.displayId);
+    closeHostPeerConnection(request.participantId, true);
+    const record = createHostPeerConnection(
+      request.participantId,
+      request.displayId,
+      stream
+    );
+    const offer = await record.connection.createOffer();
+    logRtcDiagnostic("webrtc_offer_created", {
+      role: "host",
+      iceRestart: true
+    });
+    await record.connection.setLocalDescription(offer);
+    await sendSocketSignal(sessionSocket, "rtc:offer", {
+      ...record.connection.localDescription.toJSON(),
+      participantId: request.participantId,
+      displayId: request.displayId
+    });
+    logRtcDiagnostic("offer_sent", {
+      role: "host",
+      iceRestart: true
+    });
+    startRtcConnectionTimeout(record.connection, "host");
+  } catch (error) {
+    logRtcDiagnostic("ice_restart_error", {
+      role: "host",
+      errorName: error.name,
+      message: error.message
+    });
+    setFormError("session", `Could not restart the screen connection: ${error.message}`);
+  }
+}
+
 async function applyPendingIceCandidates(connection, candidates = pendingIceCandidates) {
   const queuedCandidates = candidates.splice(0, candidates.length);
   for (const candidate of queuedCandidates) {
-    console.log("[WebRTC]", sessionSocketRole, "adding queued ICE candidate",
-      candidate && candidate.candidate
-        ? candidate.candidate.match(/\btyp\s+(\w+)/)?.[1] || "unknown"
-        : "complete");
-    await connection.addIceCandidate(candidate === null || candidate.candidate === null
-      ? null : new RTCIceCandidate(candidate));
+    const details = rtcCandidateDetails(candidate && candidate.candidate, connection);
+    try {
+      await connection.addIceCandidate(candidate === null || candidate.candidate === null
+        ? null : new RTCIceCandidate(candidate));
+      logRtcDiagnostic("ice_candidate_remote_added", {
+        role: sessionSocketRole,
+        ...details,
+        queued: true,
+        complete: !candidate || candidate.candidate === null
+      });
+    } catch (error) {
+      logRtcDiagnostic("ice_candidate_add_error", {
+        role: sessionSocketRole,
+        ...details,
+        errorName: error.name,
+        message: error.message
+      });
+      throw error;
+    }
   }
+}
+
+function receiveRemoteOffer(socket, offer) {
+  logRtcDiagnostic("offer_received", { role: "remote" });
+  const session = readSession();
+  if (sessionSocket !== socket || sessionSocketRole !== "remote" ||
+      !session || session.role !== "remote" ||
+      session.status !== "approved" || !rtcIceServers) {
+    pendingRemoteOffer = offer;
+    logRtcDiagnostic("offer_deferred", {
+      role: "remote",
+      reason: !rtcIceServers ? "ice_configuration_pending" : "approval_pending"
+    });
+    return;
+  }
+  if (offer.participantId !== session.participantId ||
+      offer.displayId !== session.assignedDisplayId) {
+    logRtcDiagnostic("offer_ignored", {
+      role: "remote",
+      reason: "participant_or_display_mismatch"
+    });
+    return;
+  }
+  negotiateRemoteOffer(socket, offer).catch(error => {
+    logRtcDiagnostic("signaling_error", {
+      role: "remote",
+      stage: "offer",
+      errorName: error.name,
+      message: error.message
+    });
+    updateRtcStatus("Disconnected");
+    setFormError("session", `Could not connect to the host's screen: ${error.message}`);
+    showScreenMessage(`Could not negotiate the screen connection: ${error.message}`, true);
+  });
+}
+
+async function negotiateRemoteOffer(socket, offer) {
+  const connection = createPeerConnection("remote");
+  showScreenMessage("Negotiating the screen connection…");
+  updateRtcStatus("Negotiating");
+  startRtcConnectionTimeout(connection, "remote");
+  await connection.setRemoteDescription({ type: offer.type, sdp: offer.sdp });
+  logRtcDiagnostic("remote_description_set", { role: "remote", type: "offer" });
+  await applyPendingIceCandidates(connection);
+  const answer = await connection.createAnswer();
+  logRtcDiagnostic("webrtc_answer_created", { role: "remote" });
+  await connection.setLocalDescription(answer);
+  await sendSocketSignal(socket, "rtc:answer", {
+    ...connection.localDescription.toJSON(),
+    participantId: offer.participantId,
+    displayId: offer.displayId
+  });
+  logRtcDiagnostic("answer_sent", { role: "remote" });
+}
+
+function processPendingRemoteOffer(socket) {
+  if (!pendingRemoteOffer || sessionSocket !== socket ||
+      sessionSocketRole !== "remote" || !rtcIceServers ||
+      readSession()?.status !== "approved") {
+    return;
+  }
+  const offer = pendingRemoteOffer;
+  pendingRemoteOffer = null;
+  receiveRemoteOffer(socket, offer);
 }
 
 function currentRoute() {
@@ -3096,6 +3586,8 @@ function remotePage(session) {
               : session.screenUnavailable
                 ? "The monitor assigned to this guest is unavailable. The host must assign an available monitor."
                 : "Waiting for the host to start sharing…"}</p>
+            <button class="button button-secondary button-small screen-retry"
+              type="button" data-action="retry-webrtc" hidden>Retry connection</button>
           </div>
         </div>
         <div class="remote-status">
@@ -3494,7 +3986,6 @@ function render() {
   }
 
   if (session && page === "/remote" && session.role === "remote" && session.status === "approved") {
-    createPeerConnection("remote");
     attachRemoteVideo();
   }
 
@@ -3936,6 +4427,11 @@ function connectSessionSocket(role, code, expiresAt) {
   }
 
   closeSessionSocket();
+  if (role === "remote") {
+    updateRtcStatus("Waiting for host approval");
+  } else {
+    updateRtcStatus("Waiting for guest");
+  }
   if (role === "host" && hostAgentBridgeMode) {
     reportHostAgentDiagnostic("socket_connect_attempt", { transport: "auto" });
   }
@@ -3944,9 +4440,6 @@ function connectSessionSocket(role, code, expiresAt) {
   sessionSocketRole = role;
   sessionSocketCode = code;
   sessionSocketExpiresAt = expiresAt;
-  if (role === "remote") {
-    createPeerConnection("remote");
-  }
 
   socket.on("connect", () => {
     if (role === "host" && hostAgentBridgeMode) {
@@ -4060,13 +4553,27 @@ function connectSessionSocket(role, code, expiresAt) {
           nextGuestInputSequence = Math.max(1, remoteSession.nextInputSequence || 1);
         }
       }
-      if (Array.isArray(result.iceServers) && result.iceServers.length > 0) {
-        rtcIceServers = result.iceServers;
-        if (role === "remote" && peerConnection && !peerConnection.localDescription) {
-          peerConnection.setConfiguration({ iceServers: rtcIceServers });
-        }
-        console.log("[WebRTC]", role, "ICE servers configured", rtcIceServers.length);
+      if (!Array.isArray(result.iceServers) || result.iceServers.length === 0 ||
+          !["all", "relay"].includes(result.iceTransportPolicy)) {
+        const message = "The backend did not provide a valid WebRTC ICE configuration.";
+        logRtcDiagnostic("ice_configuration_error", { role, message });
+        setFormError(role === "host" ? "session" : "join", message);
+        socket.disconnect();
+        return;
       }
+      rtcIceServers = result.iceServers;
+      rtcIceTransportPolicy = result.iceTransportPolicy;
+      const serverTypes = [...new Set(rtcIceServers.flatMap(server => {
+        const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+        return urls.filter(url => typeof url === "string")
+          .map(url => url.split(":")[0].toLowerCase());
+      }))];
+      logRtcDiagnostic("ice_servers_configured", {
+        role,
+        serverTypes,
+        serverUrls: safeRtcServerUrls(rtcIceServers),
+        iceTransportPolicy: rtcIceTransportPolicy
+      });
       sessionSocketExpiresAt = result.expiresAt;
       updateSocketSession(socket, result.status, result.expiresAt, undefined, undefined,
         role === "remote" ? {
@@ -4101,6 +4608,14 @@ function connectSessionSocket(role, code, expiresAt) {
       }
       if (Array.isArray(result.messages)) {
         mergeChatHistory(result.messages);
+      }
+      if (role === "remote" && result.status === "approved" &&
+          rtcDiagnosticStartedAt === null) {
+        rtcDiagnosticStartedAt = performance.now();
+        updateRtcStatus("Approved");
+      }
+      if (role === "remote") {
+        processPendingRemoteOffer(socket);
       }
     };
     if (role === "host" && hostAgentBridgeMode) {
@@ -4365,6 +4880,13 @@ function connectSessionSocket(role, code, expiresAt) {
         screenUnavailable: update.screenUnavailable === true,
         ...(update.displayName ? { displayName: update.displayName } : {})
       });
+    if (update.status === "approved" && rtcDiagnosticStartedAt === null) {
+      rtcDiagnosticStartedAt = performance.now();
+      rtcCandidateTypesSeen.clear();
+      logRtcDiagnostic("approve_received", { role: "remote" });
+      updateRtcStatus("Approved");
+    }
+    processPendingRemoteOffer(socket);
     if (currentRoute().page === "/waiting" || currentRoute().page === "/remote") {
       render();
     }
@@ -4438,33 +4960,12 @@ function connectSessionSocket(role, code, expiresAt) {
     }
   });
 
-  socket.on("rtc:offer", async offer => {
-    console.log("[WebRTC]", role, "signaling received", "rtc:offer");
-    if (sessionSocket !== socket || role !== "remote" ||
-        !readSession() || readSession().status !== "approved" ||
-        offer.participantId !== readSession().participantId ||
-        offer.displayId !== readSession().assignedDisplayId) {
-      return;
-    }
-    try {
-      const connection = createPeerConnection("remote");
-      await connection.setRemoteDescription({ type: offer.type, sdp: offer.sdp });
-      await applyPendingIceCandidates(connection);
-      const answer = await connection.createAnswer();
-      await connection.setLocalDescription(answer);
-      await sendSocketSignal(socket, "rtc:answer", {
-        ...connection.localDescription.toJSON(),
-        participantId: offer.participantId,
-        displayId: offer.displayId
-      });
-    } catch (error) {
-      updateRtcStatus("Disconnected");
-      setFormError("session", `Could not connect to the host's screen: ${error.message}`);
-    }
+  socket.on("rtc:offer", offer => {
+    receiveRemoteOffer(socket, offer);
   });
 
   socket.on("rtc:answer", async answer => {
-    console.log("[WebRTC]", role, "signaling received", "rtc:answer");
+    logRtcDiagnostic("answer_received", { role });
     const record = answer && hostPeerConnections.get(answer.participantId);
     if (sessionSocket !== socket || role !== "host" || !record ||
         answer.displayId !== record.displayId) {
@@ -4472,15 +4973,21 @@ function connectSessionSocket(role, code, expiresAt) {
     }
     try {
       await record.connection.setRemoteDescription({ type: answer.type, sdp: answer.sdp });
+      logRtcDiagnostic("remote_description_set", { role: "host", type: "answer" });
       await applyPendingIceCandidates(record.connection, record.pendingIceCandidates);
     } catch (error) {
+      logRtcDiagnostic("signaling_error", {
+        role: "host",
+        stage: "answer",
+        errorName: error.name,
+        message: error.message
+      });
       updateRtcStatus("Disconnected");
       setFormError("session", `Could not complete the screen connection: ${error.message}`);
     }
   });
 
   socket.on("rtc:ice-candidate", async candidate => {
-    console.log("[WebRTC]", role, "signaling received", "rtc:ice-candidate");
     if (sessionSocket !== socket) {
       return;
     }
@@ -4504,22 +5011,57 @@ function connectSessionSocket(role, code, expiresAt) {
         candidate.displayId !== (readSession() && readSession().assignedDisplayId)) {
       return;
     }
+    const candidateDetails = rtcCandidateDetails(candidatePayload.candidate, connection);
+    logRtcDiagnostic("ice_candidate_remote_received", {
+      role,
+      ...candidateDetails,
+      complete: candidatePayload.candidate === null
+    });
     if (!connection || !connection.remoteDescription) {
       if (candidates) {
         candidates.push(candidatePayload);
+        logRtcDiagnostic("ice_candidate_remote_queued", {
+          role,
+          ...candidateDetails,
+          complete: candidatePayload.candidate === null
+        });
       }
       return;
     }
     try {
-      console.log("[WebRTC]", role, "adding ICE candidate",
-        candidatePayload.candidate
-          ? candidatePayload.candidate.match(/\btyp\s+(\w+)/)?.[1] || "unknown" : "complete");
       await connection.addIceCandidate(candidatePayload.candidate === null
         ? null : new RTCIceCandidate(candidatePayload));
+      logRtcDiagnostic("ice_candidate_remote_added", {
+        role,
+        ...candidateDetails,
+        complete: candidatePayload.candidate === null
+      });
     } catch (error) {
+      logRtcDiagnostic("ice_candidate_add_error", {
+        role,
+        ...candidateDetails,
+        errorName: error.name,
+        message: error.message
+      });
       updateRtcStatus("Disconnected");
       setFormError("session", `Could not apply a network candidate: ${error.message}`);
     }
+  });
+
+  socket.on("rtc:restart-request", request => {
+    if (sessionSocket !== socket || role !== "host" || !request ||
+        typeof request.participantId !== "string" ||
+        typeof request.displayId !== "string") {
+      return;
+    }
+    logRtcDiagnostic("ice_restart_received", { role: "host" });
+    restartHostPeerConnection(request).catch(error => {
+      logRtcDiagnostic("ice_restart_error", {
+        role: "host",
+        errorName: error.name,
+        message: error.message
+      });
+    });
   });
 
   socket.on("disconnect", reason => {
@@ -4837,6 +5379,43 @@ app.addEventListener("click", async event => {
   const action = button.dataset.action;
   let session = readSession();
 
+  if (action === "retry-webrtc") {
+    if (!session || session.role !== "remote" || session.status !== "approved" ||
+        !sessionSocket || !sessionSocket.connected || !session.participantId ||
+        !session.assignedDisplayId) {
+      showScreenMessage("The approved session connection is unavailable. Rejoin and ask the host to approve you again.", true);
+      return;
+    }
+    button.disabled = true;
+    rtcDiagnosticStartedAt = performance.now();
+    rtcCandidateTypesSeen.clear();
+    try {
+      const connection = replaceRemotePeerConnection();
+      logRtcDiagnostic("ice_restart_requested", { role: "remote" });
+      updateRtcStatus("Negotiating");
+      showScreenMessage("Restarting the screen connection…");
+      await sendSocketSignal(sessionSocket, "rtc:restart-request", {
+        participantId: session.participantId,
+        displayId: session.assignedDisplayId
+      });
+      logRtcDiagnostic("ice_restart_accepted", { role: "remote" });
+      startRtcConnectionTimeout(connection, "remote");
+    } catch (error) {
+      logRtcDiagnostic("ice_restart_error", {
+        role: "remote",
+        errorName: error.name,
+        message: error.message
+      });
+      updateRtcStatus("Disconnected");
+      showScreenMessage(`Could not restart the connection: ${error.message}`, true);
+    } finally {
+      if (button.isConnected) {
+        button.disabled = false;
+      }
+    }
+    return;
+  }
+
   if (action === "toggle-quick-chat") {
     quickChatOpen = !quickChatOpen;
     if (quickChatOpen) {
@@ -5042,6 +5621,10 @@ app.addEventListener("click", async event => {
             displayId,
             permission
           });
+          rtcDiagnosticStartedAt = performance.now();
+          rtcCandidateTypesSeen.clear();
+          logRtcDiagnostic("approve_received", { role: "host" });
+          updateRtcStatus("Approved");
         } catch (error) {
           setFormError("session", error.message);
           if (button.isConnected) {

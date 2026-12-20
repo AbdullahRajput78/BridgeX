@@ -36,8 +36,11 @@
     <p>The Agent runs in the background to provide screen sharing and host-approved remote control.</p>
     <p class="diagnostic" id="backend-url"></p>
     <p class="diagnostic" id="agent-status"></p>
+    <p class="diagnostic" id="rtc-status" role="status">Last WebRTC status: Waiting for guest</p>
     <p class="diagnostic" id="agent-error" role="alert" hidden></p>
     <p class="diagnostic" id="agent-log"></p>
+    <button class="button" id="open-devtools" type="button">Open developer tools</button>
+    <button class="button" id="copy-diagnostics" type="button">Copy diagnostics</button>
     <button class="button" id="create-session" type="button">Create Session</button>
     <p id="create-session-status" role="status" aria-live="polite">
       This fallback creates a session from the Agent window if website detection fails.
@@ -53,6 +56,13 @@
         "Opening the Agent window and creating a session…";
       window.bridgeXAgent.createSession();
     });
+    document.querySelector("#open-devtools").addEventListener("click", () => {
+      window.bridgeXAgent.openDevTools();
+    });
+    document.querySelector("#copy-diagnostics").addEventListener("click", () => {
+      window.bridgeXAgent.copyDiagnostics();
+      document.querySelector("#copy-diagnostics").textContent = "Diagnostics copied";
+    });
     document.querySelector("#backend-url").textContent =
       `Backend: ${query.get("backendUrl") || "Unavailable"}`;
     document.querySelector("#agent-log").textContent =
@@ -61,6 +71,8 @@
       document.querySelector("#backend-url").textContent = `Backend: ${state.backendUrl}`;
       document.querySelector("#agent-status").textContent =
         `Phase: ${state.phase} · Socket.IO: ${state.backendStatus} · Health API: ${state.backendHealthStatus}`;
+      document.querySelector("#rtc-status").textContent =
+        `Last WebRTC status: ${state.rtcStatus}`;
       const errorElement = document.querySelector("#agent-error");
       errorElement.hidden = !state.lastError;
       errorElement.textContent = state.lastError

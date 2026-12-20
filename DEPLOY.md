@@ -28,6 +28,7 @@ values in source files or share them in logs.
 | `TURN_URLS` | No; recommended if clients need a TURN relay | No | `turn:REPLACE-WITH-TURN-HOST:3478` |
 | `TURN_USERNAME` | No; required with `TURN_CREDENTIAL` when using TURN auth | Yes | `REPLACE-WITH-TURN-USERNAME` |
 | `TURN_CREDENTIAL` | No; required with `TURN_USERNAME` when using TURN auth | Yes | `REPLACE-WITH-TURN-CREDENTIAL` |
+| `BRIDGEX_FORCE_ICE_RELAY` | Development only; defaults to `false` | No | `false` |
 | `HOST_AGENT_DOWNLOAD_URL` | No; required to offer installer downloads | No | `https://REPLACE-WITH-INSTALLER-URL` |
 | `COOKIE_SAMESITE` | No; defaults to `lax` | No | `lax` |
 
@@ -35,6 +36,12 @@ values in source files or share them in logs.
 `TURN_URLS` accepts comma-separated `turn:` or `turns:` URLs. Keep provider-issued
 TURN credentials in Render's secret environment settings. The root and `api`
 subdomains are same-site, so the default `lax` cookie setting is appropriate.
+Set `TURN_URLS` to one or more comma-separated provider URLs, for example
+`turn:turn.example.net:3478?transport=udp,turns:turn.example.net:5349?transport=tcp`.
+Set `TURN_USERNAME` and `TURN_CREDENTIAL` to the matching provider credentials;
+never put credentials in the TURN URL. The development-only
+`BRIDGEX_FORCE_ICE_RELAY=true` setting verifies relay-only connectivity and is
+rejected when `NODE_ENV=production`.
 `COOKIE_SAMESITE=none` is only accepted when `NODE_ENV=production`, where cookies
 are marked Secure and require HTTPS.
 

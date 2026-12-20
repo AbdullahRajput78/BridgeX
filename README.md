@@ -4,7 +4,7 @@ BridgeX is a host-approved remote support prototype. A host creates a temporary 
 
 The website includes Agent onboarding and release download pages. The local Agent service reports status/version, display inventory, and accepts an authenticated session handoff. It does not expose remote-control commands.
 
-> **Project status:** The source and backend currently require Host Agent 1.2.4/API v2. Release tags must use `host-agent-v1.2.4`, and the matching production installer must be rebuilt before distribution. Interactive installer/uninstaller validation is still required.
+> **Project status:** The source and backend currently require Host Agent 1.2.5/API v2. Release tags must use `host-agent-v1.2.5`, and the matching production installer must be rebuilt before distribution. Interactive installer/uninstaller validation is still required.
 
 ## Contents
 
@@ -264,6 +264,7 @@ The Agent local service:
 | `APIKEY` or `GEMINI_API_KEY` | Backend | Gemini API key. The key stays server-side. The project-root `.env` is loaded by `dotenv`. |
 | `TURN_URLS` | Backend | Comma-separated `turn:`/`turns:` URLs. |
 | `TURN_USERNAME`, `TURN_CREDENTIAL` | Backend | Must both be set or both empty; use short-lived TURN credentials. |
+| `BRIDGEX_FORCE_ICE_RELAY` | Backend development only | Set to `true` to require TURN relay candidates during development. Production refuses this setting. |
 | `HOST_AGENT_DOWNLOAD_URL` | Backend | Optional HTTPS installer URL (or loopback HTTP for local development). If unset, the backend serves the locally built installer when it exists. |
 
 Example local development configuration:
@@ -354,8 +355,8 @@ On disconnect, the host disconnect ends the active session. A guest disconnect m
 The workflow `.github/workflows/host-agent-release.yml` builds the Windows x64 NSIS installer and creates a GitHub Release when a tag matching `host-agent-v*` is pushed:
 
 ```powershell
-git tag host-agent-v1.2.4
-git push origin host-agent-v1.2.4
+git tag host-agent-v1.2.5
+git push origin host-agent-v1.2.5
 ```
 
 Before tagging, configure GitHub Actions repository variables `BRIDGEX_BACKEND_URL` and `BRIDGEX_WEB_ORIGINS` with the public HTTPS Render backend and Netlify site origins. The workflow embeds these values in the installer, uses `GITHUB_TOKEN` with `contents: write`, and publishes `BridgeX-Host-Agent-Setup-x64.exe`. This workspace currently has no Git repository or configured GitHub remote, so the workflow cannot publish from here.

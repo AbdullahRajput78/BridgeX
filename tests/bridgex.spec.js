@@ -1662,7 +1662,7 @@ test("host onboarding does not mistake an unavailable status endpoint for an ins
 });
 
 test("host onboarding accepts a compatible running Agent and rejects an old version", async () => {
-  let agentVersion = "1.2.4";
+  let agentVersion = "1.2.5";
   await hostPage.route("http://127.0.0.1:43187/health", route => route.fulfill({
     status: 200,
     contentType: "application/json",
@@ -1730,7 +1730,7 @@ test("Agent handoff uses the main-verified session details without a renderer lo
     await window.__agentAttachCallback({
       code: "ABC234",
       token: "a".repeat(64),
-      agentVersion: "1.2.4",
+      agentVersion: "1.2.5",
       sessionInfo: {
         status: "valid",
         expiresAt: Date.now() + 60000
@@ -1780,7 +1780,7 @@ test("backend rejects an older Agent and accepts the current minimum version", a
       });
     });
     const oldAgent = await joinWithVersion("1.2.3");
-    const currentAgent = await joinWithVersion("1.2.4");
+    const currentAgent = await joinWithVersion("1.2.5");
     return {
       oldAgentStatus: oldAgent.status,
       currentAgentOk: currentAgent.ok,
@@ -1795,6 +1795,67 @@ test("backend rejects an older Agent and accepts the current minimum version", a
   });
 });
 
+test("backend gives the Host Agent and guest the same runtime ICE configuration", async () => {
+  const code = await createSession();
+  await hostPage.waitForFunction(() => typeof window.io === "function");
+  const configurations = await hostPage.evaluate(async accessCode => {
+    const backendUrl = window.BRIDGEX_CONFIG.backendUrl || window.location.origin;
+    const tokenResponse = await fetch(
+      `/api/sessions/${encodeURIComponent(accessCode)}/agent-token`,
+      { method: "POST", credentials: "include" }
+    );
+    if (!tokenResponse.ok) {
+      throw new Error(`Agent token request failed with HTTP ${tokenResponse.status}.`);
+    }
+    const { token } = await tokenResponse.json();
+    const join = (eventName, payload) => new Promise((resolve, reject) => {
+      const socket = window.io(backendUrl, { withCredentials: true });
+      const timer = window.setTimeout(() => {
+        socket.disconnect();
+        reject(new Error(`${eventName} timed out.`));
+      }, 5000);
+      socket.on("connect", () => {
+        socket.emit(eventName, payload, result => {
+          window.clearTimeout(timer);
+          socket.disconnect();
+          const urls = (result && result.iceServers || []).flatMap(server =>
+            Array.isArray(server.urls) ? server.urls : [server.urls]
+          );
+          resolve({
+            ok: result && result.ok,
+            iceTransportPolicy: result && result.iceTransportPolicy,
+            serverTypes: [...new Set(urls.map(url => String(url).split(":")[0]))]
+          });
+        });
+      });
+      socket.on("connect_error", error => {
+        window.clearTimeout(timer);
+        socket.disconnect();
+        reject(new Error(error.message));
+      });
+    });
+    const agent = await join("host:agent-join", {
+      code: accessCode,
+      token,
+      agentVersion: "1.2.5"
+    });
+    const guest = await join("request:access", {
+      code: accessCode,
+      requestedPermission: "view-only"
+    });
+    return { agent, guest };
+  }, code);
+
+  expect(configurations.agent.ok).toBe(true);
+  expect(configurations.guest.ok).toBe(true);
+  expect(configurations.agent.iceTransportPolicy).toBe(
+    configurations.guest.iceTransportPolicy
+  );
+  expect(configurations.agent.serverTypes).toEqual(configurations.guest.serverTypes);
+  expect(configurations.agent.serverTypes).toContain("stun");
+  expect(["all", "relay"]).toContain(configurations.agent.iceTransportPolicy);
+});
+
 test("host onboarding shows an error when starting a session takes over 30 seconds", async () => {
   await hostPage.clock.install();
   await hostPage.evaluate(() => delete window.bridgeXHost);
@@ -1805,7 +1866,7 @@ test("host onboarding shows an error when starting a session takes over 30 secon
       agent: "BridgeX Host Agent",
       applicationId: "com.bridgex.hostagent",
       apiVersion: 2,
-      version: "1.2.4",
+      version: "1.2.5",
       status: "running",
       backendStatus: "connected",
       capabilities: [
@@ -1835,7 +1896,7 @@ test("host onboarding shows the session service error and allows retry", async (
       agent: "BridgeX Host Agent",
       applicationId: "com.bridgex.hostagent",
       apiVersion: 2,
-      version: "1.2.4",
+      version: "1.2.5",
       status: "running",
       backendStatus: "connected",
       capabilities: [

@@ -120,7 +120,7 @@ const io = new Server(server, {
 });
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.APIKEY || "";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
-const HOST_AGENT_MINIMUM_VERSION = "1.2.4";
+const HOST_AGENT_MINIMUM_VERSION = "1.2.5";
 function compareHostAgentVersions(version, minimum) {
   const parse = value => {
     if (typeof value !== "string" || !/^\d+\.\d+\.\d+$/.test(value)) {
@@ -187,12 +187,22 @@ const GEMINI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const MAX_GEMINI_MESSAGES = 20;
 const MAX_GEMINI_USER_MESSAGE_LENGTH = 500;
 const MAX_GEMINI_ASSISTANT_MESSAGE_LENGTH = 2500;
+const MAX_RTC_RESTARTS_PER_MINUTE = 3;
 const TURN_URLS = (process.env.TURN_URLS || "")
   .split(",")
   .map(url => url.trim())
   .filter(Boolean);
 const TURN_USERNAME = process.env.TURN_USERNAME || "";
 const TURN_CREDENTIAL = process.env.TURN_CREDENTIAL || "";
+const forceIceRelaySetting = (process.env.BRIDGEX_FORCE_ICE_RELAY || "")
+  .trim().toLowerCase();
+if (!["", "0", "false", "1", "true"].includes(forceIceRelaySetting)) {
+  throw new Error("BRIDGEX_FORCE_ICE_RELAY must be true or false.");
+}
+const FORCE_ICE_RELAY = ["1", "true"].includes(forceIceRelaySetting);
+if (FORCE_ICE_RELAY && process.env.NODE_ENV === "production") {
+  throw new Error("BRIDGEX_FORCE_ICE_RELAY is development-only.");
+}
 const sessions = new Map();
 const sessionSummaries = new Map();
 const expiredCodes = new Map();
@@ -236,6 +246,13 @@ function getIceServers() {
     });
   }
   return iceServers;
+}
+
+function getRtcConfiguration() {
+  return {
+    iceServers: getIceServers(),
+    iceTransportPolicy: FORCE_ICE_RELAY ? "relay" : "all"
+  };
 }
 
 app.use(cors((request, callback) => {
@@ -814,12 +831,22 @@ function relaySignal(socket, eventName, payload, acknowledge) {
       !payload || payload.displayId !== participant.assignedDisplayId ||
       (eventName === "rtc:offer" && !isHost) ||
       (eventName === "rtc:answer" && !isRemote)) {
+    console.warn("[webrtc] signaling rejected", {
+      event: eventName,
+      senderRole: socket.data.role || "unknown",
+      reason: "not_authorized"
+    });
     acknowledge({ ok: false, status: "not_authorized" });
     return;
   }
 
   const targetSocketId = isHost ? participant.socketId : sessionMediaSocketId(session);
   if (!targetSocketId || !io.sockets.adapter.rooms.get(code)?.has(targetSocketId)) {
+    console.warn("[webrtc] signaling rejected", {
+      event: eventName,
+      senderRole: socket.data.role || "unknown",
+      reason: "participant_unavailable"
+    });
     acknowledge({ ok: false, status: "participant_unavailable" });
     return;
   }
@@ -839,6 +866,71 @@ function relaySignal(socket, eventName, payload, acknowledge) {
   }
 
   io.to(targetSocketId).emit(eventName, payload);
+  const candidateDetails = eventName === "rtc:ice-candidate" &&
+      typeof payload.candidate === "string"
+    ? {
+      candidateType: payload.candidate.match(/\btyp\s+([a-z0-9]+)/i)?.[1] || "unknown",
+      protocol: payload.candidate.match(/^candidate:\S+\s+\d+\s+([a-z0-9]+)/i)?.[1] || "unknown"
+    } : {};
+  console.info("[webrtc] signaling forwarded", {
+    event: eventName,
+    senderRole: socket.data.role || "unknown",
+    ...candidateDetails
+  });
+  acknowledge({ ok: true });
+}
+
+function relayIceRestartRequest(socket, payload, acknowledge) {
+  const code = socket.data.code;
+  const session = code && getActiveSession(code);
+  const participantId = payload && payload.participantId;
+  const participant = session && session.participants.get(participantId);
+  const isRemote = session && socket.data.role === "remote" &&
+    socket.data.participantId === participantId && participant &&
+    participant.socketId === socket.id;
+  if (!session || session.state !== "approved" || !isRemote ||
+      participant.status !== "approved" ||
+      participant.viewingEnabled === false || session.sessionPaused === true ||
+      !participant.assignedDisplayId ||
+      payload.displayId !== participant.assignedDisplayId ||
+      !session.displays.get(participant.assignedDisplayId)?.available) {
+    console.warn("[webrtc] ICE restart rejected", {
+      senderRole: socket.data.role || "unknown",
+      reason: "not_authorized"
+    });
+    acknowledge({ ok: false, status: "not_authorized" });
+    return;
+  }
+
+  const now = Date.now();
+  if (!Number.isFinite(participant.rtcRestartWindowStartedAt) ||
+      now - participant.rtcRestartWindowStartedAt >= 60000) {
+    participant.rtcRestartWindowStartedAt = now;
+    participant.rtcRestartCount = 0;
+  }
+  if (participant.rtcRestartCount >= MAX_RTC_RESTARTS_PER_MINUTE) {
+    console.warn("[webrtc] ICE restart rejected", {
+      senderRole: socket.data.role,
+      reason: "rate_limited"
+    });
+    acknowledge({ ok: false, status: "rate_limited" });
+    return;
+  }
+
+  const targetSocketId = sessionMediaSocketId(session);
+  if (!targetSocketId || !io.sockets.adapter.rooms.get(code)?.has(targetSocketId)) {
+    acknowledge({ ok: false, status: "participant_unavailable" });
+    return;
+  }
+  participant.rtcRestartCount += 1;
+  io.to(targetSocketId).emit("rtc:restart-request", {
+    participantId,
+    displayId: participant.assignedDisplayId
+  });
+  console.info("[webrtc] ICE restart request forwarded", {
+    senderRole: socket.data.role,
+    restartsInWindow: participant.rtcRestartCount
+  });
   acknowledge({ ok: true });
 }
 
@@ -1164,7 +1256,7 @@ io.on("connection", socket => {
       selectedDisplayId: session.selectedDisplayId,
       globalViewOnly: session.globalViewOnly === true,
       sessionPaused: session.sessionPaused === true,
-      iceServers: getIceServers(),
+      ...getRtcConfiguration(),
       displays: [...session.displays.values()],
       selectedDisplayId: session.selectedDisplayId,
       participants: getPublicParticipants(session)
@@ -1233,7 +1325,7 @@ io.on("connection", socket => {
       screenSharing: true,
       globalViewOnly: session.globalViewOnly === true,
       sessionPaused: session.sessionPaused === true,
-      iceServers: getIceServers(),
+      ...getRtcConfiguration(),
       participants: getPublicParticipants(session)
     });
   });
@@ -1328,7 +1420,7 @@ io.on("connection", socket => {
       annotationsEnabled: session.annotationsEnabled !== false,
       requiresName: participant.requiresName,
       messages: getChatHistory(session, "remote", participantId),
-      iceServers: getIceServers()
+      ...getRtcConfiguration()
     });
   });
 
@@ -1381,7 +1473,7 @@ io.on("connection", socket => {
       viewingEnabled: participant.viewingEnabled !== false,
       accessPaused: participant.accessPaused === true,
       isController: session.controllersByDisplay?.get(participant.assignedDisplayId) === participant.participantId,
-      iceServers: getIceServers()
+      ...getRtcConfiguration()
     });
   });
 
@@ -2138,6 +2230,10 @@ io.on("connection", socket => {
 
   socket.on("rtc:ice-candidate", (candidate, acknowledge = () => {}) => {
     relaySignal(socket, "rtc:ice-candidate", candidate, acknowledge);
+  });
+
+  socket.on("rtc:restart-request", (payload, acknowledge = () => {}) => {
+    relayIceRestartRequest(socket, payload, acknowledge);
   });
 
   socket.on("session:end", (payload, acknowledge) => {

@@ -3,7 +3,7 @@ const { createAgentStatusServer } = require("../host-agent/agent-status-server")
 
 test("Host Agent status separates Socket.IO connectivity from HTTP health", async () => {
   const server = createAgentStatusServer({
-    version: "1.2.4",
+    version: "1.2.5",
     allowedOrigins: ["https://bridge.example.test"],
     getAgentStatus: () => ({
       backendStatus: "disconnected",
@@ -40,7 +40,7 @@ test("Host Agent status separates Socket.IO connectivity from HTTP health", asyn
 
 test("Host Agent attach returns a specific backend status when session lookup fails", async () => {
   const server = createAgentStatusServer({
-    version: "1.2.4",
+    version: "1.2.5",
     allowedOrigins: ["https://bridge.example.test"],
     attachSession: async () => {
       const error = new Error("Session lookup failed with HTTP 502.");
