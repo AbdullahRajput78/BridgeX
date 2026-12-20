@@ -34,7 +34,7 @@ The website includes Agent onboarding and release download pages. The local Agen
 5. Guest input is sent through the backend. The backend checks identity, approval, active access, display assignment, controller ownership, permission, and input sequence before relaying it. The Electron Host Agent checks the participant and permission again before using `nut-js`.
 6. The host can pause or revoke access, disable viewing, revoke all control, or end the session. A guest can leave without ending other guests' sessions.
 
-Browser-only mode can create a session, but approving a guest for screen sharing requires the Windows Host Agent to report Automatic Credential Protection as ready. Native monitor selection, annotation overlays, and mouse/keyboard execution also require the Agent.
+All screen sharing is unfiltered, whether hosted in a browser or through the Agent. Anything visible on the chosen screen, including passwords and private content, may be seen by the guest. Native monitor selection, annotation overlays, and mouse/keyboard execution require the Windows Host Agent.
 
 ## Technology stack
 

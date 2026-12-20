@@ -709,7 +709,11 @@ function cleanupPeerConnection() {
     closeHostPeerConnection(participantId);
   }
 
-  for (const displayId of hostCapturePipelines.keys()) {
+  const activeDisplayIds = new Set([
+    ...hostDisplayStreams.keys(),
+    ...hostCapturePipelines.keys()
+  ]);
+  for (const displayId of activeDisplayIds) {
     stopCredentialCapture(displayId);
   }
   hostDisplayStreams.clear();
@@ -1918,7 +1922,8 @@ function handleHostScreenEnded() {
 
 function handleHostDisplayEnded(displayId, stream) {
   const capture = hostCapturePipelines.get(displayId);
-  if (!capture || capture.sourceStream !== stream) {
+  const currentStream = capture ? capture.sourceStream : hostDisplayStreams.get(displayId);
+  if (!currentStream || currentStream !== stream) {
     return;
   }
   stopCredentialCapture(displayId);
@@ -1969,11 +1974,6 @@ function captureHostDisplay(displayId) {
     if (cached && cached.getVideoTracks().some(track => track.readyState === "live")) {
       return cached;
     }
-    if (!window.bridgeXHost ||
-        typeof window.bridgeXHost.getCredentialProtectionStatus !== "function" ||
-        credentialProtectionStatus !== "ready") {
-      throw new Error("Automatic Credential Protection is not ready. Start Chrome with --remote-debugging-port=9222 and a dedicated --user-data-dir, then restart the Host Agent.");
-    }
     if (hasMonitorSelectionApi()) {
       const inventory = await window.bridgeXHost.selectDisplay(displayId);
       updateMonitorInventory(inventory);
@@ -1986,8 +1986,8 @@ function captureHostDisplay(displayId) {
     if (!assignedDisplay) {
       throw new Error("The selected monitor is no longer available.");
     }
-    if (assignedDisplay.type !== "screen") {
-      throw new Error("Automatic Credential Protection supports full-display capture only. Select a monitor instead of an application window.");
+    if (!["screen", "browser-picker"].includes(assignedDisplay.type)) {
+      throw new Error("Choose a screen capture source.");
     }
 
     logRtcDiagnostic("capture_start_requested", {
@@ -2017,9 +2017,7 @@ function captureHostDisplay(displayId) {
       sourceStream.getTracks().forEach(track => track.stop());
       throw new Error("The session ended before monitor capture could start.");
     }
-    const pipeline = await createCredentialCapture(sourceStream, displayId);
-    const stream = pipeline.outputStream;
-    hostDisplayStreams.set(displayId, stream);
+    hostDisplayStreams.set(displayId, sourceStream);
     sourceStream.getVideoTracks().forEach(track => {
       track.addEventListener("ended", () =>
         handleHostDisplayEnded(displayId, sourceStream), { once: true });
@@ -2032,9 +2030,9 @@ function captureHostDisplay(displayId) {
       displayId,
       sourceId: assignedDisplay.sourceId || displayId,
       displayCount: getHostDisplayInventory()?.displays.length || 0,
-      trackReadyState: stream.getVideoTracks()[0]?.readyState || "missing"
+      trackReadyState: sourceStream.getVideoTracks()[0]?.readyState || "missing"
     });
-    return stream;
+    return sourceStream;
   }).catch(error => {
     logRtcDiagnostic("capture_error", {
       displayId,
@@ -2093,8 +2091,7 @@ async function startHostScreenShare(button, stream, participantId, displayId, pe
       await record.videoSender.replaceTrack(null);
       record.activeVideoTrack = null;
     }
-    const sourceTrack = hostCapturePipelines.get(displayId)?.sourceStream
-      .getVideoTracks()[0];
+    const sourceTrack = hostDisplayStreams.get(displayId)?.getVideoTracks()[0];
     const cursorSetting = sourceTrack ? sourceTrack.getSettings().cursor : undefined;
     const captureSettings = {
       contentHint: videoTrack.contentHint,
@@ -2994,8 +2991,8 @@ function renderHostAgentPage() {
       </section>
       <section class="agent-browser-fallback">
         <h2>Continue without the Host Agent</h2>
-        <p>You can create a session in browser-only mode, but screen sharing stays unavailable until the Host Agent connects and Automatic Credential Protection is ready.</p>
-        <button class="button button-quiet" type="button" data-action="create-session">Create browser session</button>
+        <p>Browser-only sharing is unfiltered: guests can see passwords and anything else visible on the chosen screen. Close sensitive content before sharing. Remote control still requires the Host Agent.</p>
+        <button class="button button-quiet" type="button" data-action="create-session">Continue in browser (unfiltered)</button>
       </section>
     </section>`;
 }
@@ -3036,7 +3033,7 @@ function informationPage(page) {
         },
         {
           title: "Screen sharing and control",
-          copy: "The host selects an available screen and permission for each guest. Screen sharing requires ready Automatic Credential Protection from the Windows Host Agent; mouse and keyboard input also require that Agent."
+          copy: "The host selects an available screen and permission for each guest. Screen sharing is unfiltered, so credentials and other visible content may be seen by guests. Mouse and keyboard input require the Windows Host Agent."
         },
         {
           title: "If a connection does not start",
@@ -3106,7 +3103,6 @@ function createPage(session) {
 
   const participants = Array.isArray(session.participants) ? session.participants : [];
   const pendingParticipants = participants.filter(participant => participant.status === "pending");
-  const credentialProtectionReady = credentialProtectionStatus === "ready";
   const isConnected = session.status === "approved";
   const timerDuration = isConnected && Number.isFinite(session.startedAt) &&
       session.expiresAt > session.startedAt
@@ -3129,13 +3125,11 @@ function createPage(session) {
         ${pendingScreenSelection(participant)}
         ${pendingPermissionSelection(participant)}
         ${!hasAvailableDisplay ? `<p class="form-error" role="status">No available screen was reported by the host.</p>` : ""}
-        ${!credentialProtectionReady ? `<p class="form-error" role="alert">${credentialProtectionStatus === "starting"
-          ? "Waiting for Automatic Credential Protection to connect. Allow will be available when it is ready."
-          : "Screen sharing is blocked until Automatic Credential Protection is ready. Start or reconnect the BridgeX Host Agent, then retry."}</p>` : ""}
+        <p class="form-error" role="alert">Screen sharing is unfiltered. Passwords and other visible content may be seen by the guest.</p>
         ${!hasHostInputBridge() ? `<p class="form-error" role="status">Remote mouse and keyboard control also requires the BridgeX Host Agent.</p>` : ""}
         ${screenSharingAvailable ? "" : `<p class="form-error" role="alert">Screen sharing is unavailable until you restart the backend server. Stop the current server in its terminal, then run <code>npm --prefix backend start</code> from the project folder.</p>`}
         <div class="request-actions">
-          <button class="button button-primary button-small" type="button" data-action="allow-request" data-participant-id="${escapeHtml(participant.participantId)}" ${screenSharingAvailable && credentialProtectionReady && !participant.requiresName && getHostDisplayInventory()?.displays.some(display => display.displayId === (pendingDisplaySelections.get(participant.participantId) || defaultDisplayId) && display.available) ? "" : "disabled"}>Allow</button>
+          <button class="button button-primary button-small" type="button" data-action="allow-request" data-participant-id="${escapeHtml(participant.participantId)}" ${screenSharingAvailable && !participant.requiresName && getHostDisplayInventory()?.displays.some(display => display.displayId === (pendingDisplaySelections.get(participant.participantId) || defaultDisplayId) && display.available) ? "" : "disabled"}>Allow</button>
           <button class="button button-danger button-small" type="button" data-action="deny-request" data-participant-id="${escapeHtml(participant.participantId)}">Decline</button>
         </div>
       </div>`
@@ -3230,11 +3224,7 @@ function createPage(session) {
         ${isConnected ? `
           <div class="notice">
             <span class="notice-icon" aria-hidden="true">●</span>
-            <span><strong>Screen sharing is active.</strong> Each guest is approved individually. You can stop sharing or end the session at any time. <span id="host-control-status">${hasHostInputBridge() ? "Guests can control" : "Remote control unavailable: run the BridgeX Host Agent"}</span> <span id="credential-protection-status" role="status">${credentialProtectionStatus === "ready"
-              ? "Automatic Credential Protection is active."
-              : credentialProtectionStatus === "starting"
-                ? "Automatic Credential Protection is connecting; shared frames remain hidden until ready."
-                : "Credential Protection unavailable. Start Chrome with --remote-debugging-port=9222 and a dedicated --user-data-dir, then restart the Host Agent."}</span></span>
+            <span><strong>Screen sharing is active.</strong> Each guest is approved individually. Screen content is unfiltered; visible credentials and private content can be seen by guests. You can stop sharing or end the session at any time. <span id="host-control-status">${hasHostInputBridge() ? "Guests can control" : "Remote control unavailable: run the BridgeX Host Agent"}</span></span>
           </div>` : ""}
 
         <div class="panel-actions">
@@ -5598,10 +5588,6 @@ app.addEventListener("click", async event => {
         participant.status === "pending")) {
     const participantId = button.dataset.participantId;
     if (action === "allow-request") {
-      if (credentialProtectionStatus !== "ready") {
-        setFormError("session", "Screen sharing is blocked until Automatic Credential Protection is ready. Start or reconnect the BridgeX Host Agent, then retry.");
-        return;
-      }
       button.disabled = true;
       const screenSelect = document.querySelector(
         `[data-action="select-request-monitor"][data-participant-id="${participantId}"]`

@@ -15,10 +15,6 @@ test.beforeEach(async ({ browser }) => {
     window.__receivedAnnotations = [];
     window.__clearedHostAnnotations = 0;
     window.bridgeXHost = {
-      getCredentialProtectionStatus: async () => "unavailable",
-      onCredentialProtectionStatus(callback) {
-        window.__credentialProtectionStatusChanged = callback;
-      },
       setSessionState(state) {
         window.__bridgeStates.push(state);
       },
@@ -93,7 +89,6 @@ async function useMockHostMonitor() {
       }]
     };
     window.bridgeXHost.getDisplays = async () => window.__monitorInventory;
-    window.bridgeXHost.getCredentialProtectionStatus = async () => "ready";
     window.bridgeXHost.selectDisplay = async displayId => {
       window.__monitorInventory.selectedDisplayId = displayId;
       return window.__monitorInventory;
@@ -241,7 +236,6 @@ test("new guests default to the primary monitor without a default-source setting
       ]
     };
     window.bridgeXHost.getDisplays = async () => window.__monitorInventory;
-    window.bridgeXHost.getCredentialProtectionStatus = async () => "ready";
     window.bridgeXHost.selectDisplay = async displayId => {
       window.__monitorInventory.selectedDisplayId = displayId;
       return window.__monitorInventory;
@@ -311,7 +305,6 @@ test("approved guests receive only their assigned screen and can be reassigned l
     window.__monitorInventory = { selectedDisplayId: "display-1", displays };
     window.__selectedMonitor = "display-1";
     window.bridgeXHost.getDisplays = async () => window.__monitorInventory;
-    window.bridgeXHost.getCredentialProtectionStatus = async () => "ready";
     window.bridgeXHost.selectDisplay = async displayId => {
       window.__selectedMonitor = displayId;
       window.__monitorInventory.selectedDisplayId = displayId;
@@ -761,12 +754,12 @@ test("host approval shares video; guest input reaches host and host end invalida
   await expect(guest.locator('[data-error="join"]')).toContainText("invalid or not found");
 });
 
-test("browser-only host explains that screen sharing requires credential protection", async () => {
+test("browser-only host can approve unfiltered view-only sharing", async () => {
   const browserOnlyContext = await hostPage.context().browser().newContext();
   guestContexts.push(browserOnlyContext);
   const browserHost = await browserOnlyContext.newPage();
   await browserHost.goto("/#/host-agent-download");
-  await browserHost.getByRole("button", { name: "Create browser session" }).click();
+  await browserHost.getByRole("button", { name: "Continue in browser (unfiltered)" }).click();
   await expect(browserHost.locator("#access-code")).toBeVisible();
   const code = await browserHost.locator("#access-code").innerText();
   const guest = await createGuestPage();
@@ -786,9 +779,17 @@ test("browser-only host explains that screen sharing requires credential protect
   const approval = browserHost.locator(
     `[data-action="allow-request"][data-participant-id="${participantId}"]`
   );
-  await expect(approval).toBeDisabled();
+  await expect(approval).toBeEnabled();
   await expect(browserHost.locator(".request-card"))
-    .toContainText("Screen sharing is blocked until Automatic Credential Protection is ready");
+    .toContainText("Screen sharing is unfiltered. Passwords and other visible content may be seen by the guest.");
+  await approval.click();
+  await expect(guest).toHaveURL(/#\/remote$/);
+  await expect.poll(() =>
+    guest.locator("#remote-screen").evaluate(video => video.videoWidth),
+    { timeout: 45000 }
+  ).toBeGreaterThan(0);
+  await expect(browserHost.locator(".notice"))
+    .toContainText("Screen content is unfiltered");
 });
 
 test("website exposes guest controls when connected to the background Host Agent", async () => {
